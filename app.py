@@ -1,23 +1,87 @@
+
 import json
 import os
+import re
+import time
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
 
 import pandas as pd
+import requests
 import streamlit as st
 from google import genai
 from google.genai import types
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-# Page Configuration
-st.set_page_config(page_title="Purchase Bill AI Agent", layout="wide")
+
+st.set_page_config(page_title="Purchase Bill Agent", layout="wide")
 st.title("Purchase Bill AI Agent")
-st.caption("Automated document extraction to excel")
 
-# Load API Key from Environment or Streamlit Secrets automatically
+_DEFAULT_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-pro-preview",
+]
+_env_models = os.getenv("GEMINI_MODELS", "")
+try:
+    if not _env_models:
+        _env_models = st.secrets.get("GEMINI_MODELS", "")
+except Exception:
+    pass
+MODELS_TO_TRY = [m.strip() for m in str(_env_models).split(",") if m.strip()] or _DEFAULT_MODELS
+
+MIME_TYPE_MAP = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+
+VOUCHER_TYPES = ["Purchase", "Sales", "Credit Note", "Debit Note"]
+
+VOUCHER_RULES = {
+    "Purchase":    {"party_dr": False, "account": "purchase", "tax": "input",  "group": "Sundry Creditors"},
+    "Debit Note":  {"party_dr": True,  "account": "purchase", "tax": "input",  "group": "Sundry Creditors"},
+    "Sales":       {"party_dr": True,  "account": "sales",    "tax": "output", "group": "Sundry Debtors"},
+    "Credit Note": {"party_dr": False, "account": "sales",    "tax": "output", "group": "Sundry Debtors"},
+}
+
+MAX_ROUND_OFF = 2.0
+
+UNIT_ALIASES = {
+    "": "nos", "no": "nos", "nos": "nos", "pcs": "nos", "pc": "nos", "piece": "nos",
+    "pieces": "nos", "number": "nos", "numbers": "nos", "unit": "nos", "units": "nos",
+    "each": "nos", "ea": "nos",
+}
+
+DATE_FORMATS = (
+    "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d-%b-%Y", "%d %b %Y",
+    "%d-%m-%y", "%d/%m/%y", "%d.%m.%Y", "%d %B %Y", "%d-%B-%Y", "%b %d, %Y",
+    "%B %d, %Y", "%d-%b-%y", "%Y%m%d",
+)
+
+GSTIN_RE = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$")
+
+
+def _get_setting(name: str, default: str = "") -> str:
+    """Read a setting from environment variables, then Streamlit secrets."""
+    val = os.getenv(name, "")
+    if not val:
+        try:
+            val = st.secrets.get(name, "")
+        except Exception:
+            val = ""
+    return str(val or default)
+
+
+
 api_key = os.getenv("GEMINI_API_KEY", "")
-
 if not api_key:
     try:
         api_key = st.secrets["GEMINI_API_KEY"]
@@ -33,244 +97,854 @@ with st.sidebar:
             help="Enter your API key if not configured in secrets.",
         )
     else:
-        st.success("API Key loaded automatically")
+        st.success("API Key loaded")
 
-# Using the stable general production model identifier
-PRODUCTION_MODEL = "gemini-3.8-flash"
+    tally_company = st.text_input("Tally Company Name", value="Enterprise-Infotech")
+    tally_url = st.text_input("Tally Server URL", value="http://localhost:9000")
+
+    auto_push = st.checkbox(
+        "Auto-push to Tally after extraction",
+        value=True,
+        help="Upload is all you do. Rows that pass every check are pushed automatically.",
+    )
+    push_warnings = st.checkbox(
+        "Also auto-push rows with warnings",
+        value=False,
+        help="Off = rows where the voucher type was guessed wait for your confirmation.",
+    )
+
+    if st.button("Clear Cache & Reset"):
+        st.cache_data.clear()
+        st.session_state.pop("push_log", None)
+        st.rerun()
 
 
-# Helper to convert/clean money values safely
-def money(value):
+_extra_names = [n.strip() for n in _get_setting("MY_BUSINESS_NAMES").split(",") if n.strip()]
+
+CFG = {
+    "company": tally_company,
+    "url": tally_url,
+    "my_names": [tally_company] + _extra_names,
+    "my_gstin": re.sub(r"\s", "", _get_setting("MY_GSTIN")).upper(),
+    "purchase_ledger": "Purchase",
+    "sales_ledger": "Sales",
+    "input": ["CGST Input", "SGST Input", "IGST Input"],
+    "output": ["CGST Output", "SGST Output", "IGST Output"],
+    "round_off_ledger": "Round Off",
+    "fy_from": _get_setting("TALLY_FY_FROM").strip(),
+    "fy_to": _get_setting("TALLY_FY_TO").strip(),
+}
+
+
+
+def s(value) -> str:
+    """Safe string: None / NaN -> '' ."""
+    if value is None:
+        return ""
+    if isinstance(value, float) and value != value:
+        return ""
+    return str(value).strip()
+
+
+def to_float(value, default=0.0):
+    """Parse numbers like '400', '400 nos', '1,200.00'."""
+    if value is None:
+        return default
+    if isinstance(value, (int, float)):
+        return default if value != value else float(value)
+    m = re.search(r"-?\d+(?:\.\d+)?", str(value).replace(",", ""))
+    return float(m.group()) if m else default
+
+
+def money(value) -> float:
     if value is None:
         return 0.0
-    cleaned = (
-        str(value)
-        .replace(",", "")
-        .replace("₹", "")
-        .replace("INR", "")
-        .strip()
-    )
+    cleaned = str(value).replace(",", "").replace("₹", "").replace("INR", "").replace("Rs.", "").strip()
     try:
-        return round(float(cleaned), 2)
+        result = round(float(cleaned), 2)
     except ValueError:
         return 0.0
+    return 0.0 if result != result else result
 
 
-# 1. DIRECT JSON PARSER
-def parse_json_file(file_bytes: bytes, filename: str):
-    try:
-        content = json.loads(file_bytes.decode("utf-8"))
-        if (
-            "invoices" in content
-            and isinstance(content["invoices"], list)
-            and len(content["invoices"]) > 0
-        ):
-            inv = content["invoices"][0]
-            supplier_obj = inv.get("supplier", {})
-            supplier_name = (
-                supplier_obj.get("name", "Unknown Supplier")
-                if isinstance(supplier_obj, dict)
-                else str(supplier_obj)
-            )
-            supplier_gstin = (
-                supplier_obj.get("gstin", "")
-                if isinstance(supplier_obj, dict)
-                else ""
-            )
-            invoice_number = inv.get("invoice_number", "")
-            invoice_date = inv.get("invoice_date", "")
-            totals = inv.get("printed_totals", {})
-            taxable = money(
-                totals.get("taxable_total", inv.get("taxable_value", 0))
-            )
-            cgst = money(totals.get("cgst", inv.get("cgst", 0)))
-            sgst = money(totals.get("sgst", inv.get("sgst", 0)))
-            igst = money(totals.get("igst", inv.get("igst", 0)))
-            total = money(
-                totals.get(
-                    "grand_total",
-                    inv.get("total_amount", taxable + cgst + sgst + igst),
-                )
-            )
-            item_rows = []
-            for item in inv.get("lines", inv.get("items", [])):
-                item_rows.append(
-                    {
-                        "Source File": filename,
-                        "Item Description": item.get("description", ""),
-                        "HSN/SAC": item.get("hsn_sac", ""),
-                        "Quantity": float(item.get("quantity", 1) or 1),
-                        "Unit Price (₹)": money(
-                            item.get("rate", item.get("unit_price", 0))
-                        ),
-                        "Line Amount (₹)": money(
-                            item.get(
-                                "taxable_amount", item.get("line_amount", 0)
-                            )
-                        ),
-                    }
-                )
-        else:
-            supplier_name = content.get("supplier_name", "Unknown Supplier")
-            supplier_gstin = content.get("supplier_gstin", "")
-            invoice_number = content.get("invoice_number", "")
-            invoice_date = content.get("invoice_date", "")
-            taxable = money(content.get("taxable_value", 0))
-            cgst = money(content.get("cgst", 0))
-            sgst = money(content.get("sgst", 0))
-            igst = money(content.get("igst", 0))
-            total = money(
-                content.get(
-                    "total_amount", taxable + cgst + sgst + igst
-                )
-            )
-            item_rows = []
-            for item in content.get("items", []):
-                item_rows.append(
-                    {
-                        "Source File": filename,
-                        "Item Description": item.get("description", ""),
-                        "HSN/SAC": item.get("hsn_sac", ""),
-                        "Quantity": float(item.get("quantity", 1) or 1),
-                        "Unit Price (₹)": money(item.get("unit_price", 0)),
-                        "Line Amount (₹)": money(item.get("line_amount", 0)),
-                    }
-                )
-
-        res = {
-            "Source File": filename,
-            "Supplier Name": supplier_name,
-            "Supplier GSTIN": supplier_gstin,
-            "Invoice Number": invoice_number,
-            "Invoice Date": invoice_date,
-            "Taxable Value (₹)": taxable,
-            "Invoice Total (₹)": total,
-            "_items": item_rows,
-        }
-        if igst > 0:
-            res["IGST (₹)"] = igst
-        else:
-            if cgst > 0:
-                res["CGST (₹)"] = cgst
-            if sgst > 0:
-                res["SGST (₹)"] = sgst
-        return res
-    except Exception as e:
-        return {
-            "Source File": filename,
-            "Supplier Name": f"JSON Error: {e}",
-            "Taxable Value (₹)": 0.0,
-            "Invoice Total (₹)": 0.0,
-            "_items": [],
-        }
+def xml_escape(text) -> str:
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "&quot;")
+        .replace("'", "&apos;")
+        .strip()
+    )
 
 
-# 2. CACHED VISION/MULTIMODAL PARSER (Prevents UI freezing & hanging loops)
-@st.cache_data(show_spinner=False)
-def extract_invoice_with_gemini_cached(
-    file_bytes: bytes, filename: str, mime_type: str, key: str
-):
-    suffix = Path(filename).suffix.lower()
-    if suffix == ".json":
-        return parse_json_file(file_bytes, filename)
+def fmt_qty(qty: float) -> str:
+    return ("%f" % qty).rstrip("0").rstrip(".") or "0"
 
-    try:
-        client = genai.Client(api_key=key)
-        prompt = """
-        Extract structured accounting details from this invoice image or document.
-        Return a valid JSON object matching this exact schema:
-        {
-            "supplier_name": "Supplier or Vendor Name",
-            "supplier_gstin": "15-digit GSTIN or empty string if not present",
-            "invoice_number": "Invoice or Bill Number",
-            "invoice_date": "YYYY-MM-DD or as appearing on invoice",
-            "taxable_value": 0.0,
-            "cgst": 0.0,
-            "sgst": 0.0,
-            "igst": 0.0,
-            "total_tax": 0.0,
-            "total_amount": 0.0,
-            "items": [
-                {
-                    "description": "Item description",
-                    "hsn_sac": "HSN/SAC code",
-                    "quantity": 1.0,
-                    "unit_price": 0.0,
-                    "line_amount": 0.0
-                }
-            ]
-        }
 
-        Rules:
-        - Extract all numerical values accurately without currency symbols or commas.
-        - If CGST/SGST apply, extract them. If IGST applies, extract igst and leave cgst/sgst as 0.0.
-        """
+def normalize_unit(unit: str) -> str:
+    key = s(unit).lower().rstrip(".")
+    return UNIT_ALIASES.get(key, key) or "nos"
 
-        contents = []
-        if suffix in [".png", ".jpg", ".jpeg", ".tif", ".tiff"]:
-            effective_mime = mime_type if mime_type else "image/jpeg"
-            contents.append(
-                types.Part.from_bytes(data=file_bytes, mime_type=effective_mime)
-            )
-        elif suffix == ".pdf":
-            contents.append(
-                types.Part.from_bytes(data=file_bytes, mime_type="application/pdf")
-            )
-        else:
-            return None
 
-        contents.append(prompt)
-
-        response = client.models.generate_content(
-            model=PRODUCTION_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.0,
-            ),
-        )
-        raw_data = json.loads(response.text)
-
-        cgst_val = money(raw_data.get("cgst", 0))
-        sgst_val = money(raw_data.get("sgst", 0))
-        igst_val = money(raw_data.get("igst", 0))
-
-        res = {
-            "Source File": filename,
-            "Supplier Name": raw_data.get("supplier_name", ""),
-            "Supplier GSTIN": raw_data.get("supplier_gstin", ""),
-            "Invoice Number": raw_data.get("invoice_number", ""),
-            "Invoice Date": raw_data.get("invoice_date", ""),
-            "Taxable Value (₹)": money(raw_data.get("taxable_value", 0)),
-            "Invoice Total (₹)": money(raw_data.get("total_amount", 0)),
-            "_items": [
-                {
-                    "Source File": filename,
-                    "Item Description": item.get("description", ""),
-                    "HSN/SAC": item.get("hsn_sac", ""),
-                    "Quantity": float(item.get("quantity", 1) or 1),
-                    "Unit Price (₹)": money(item.get("unit_price", 0)),
-                    "Line Amount (₹)": money(item.get("line_amount", 0)),
-                }
-                for item in raw_data.get("items", [])
-            ],
-        }
-
-        if igst_val > 0:
-            res["IGST (₹)"] = igst_val
-        else:
-            if cgst_val > 0:
-                res["CGST (₹)"] = cgst_val
-            if sgst_val > 0:
-                res["SGST (₹)"] = sgst_val
-
-        return res
-    except Exception as e:
-        st.error(f"Error processing {filename}: {str(e)}")
+def parse_date(value):
+    text = s(value)
+    if not text:
         return None
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
 
 
-# Build Formatted Excel Workbook
+def tally_date(value):
+    """Tally needs YYYYMMDD. Returns None if the date cannot be understood."""
+    dt = parse_date(value)
+    return dt.strftime("%Y%m%d") if dt else None
+
+
+def pick(d, *keys, default=None):
+    """First non-empty value among several possible key names."""
+    if not isinstance(d, dict):
+        return default
+    for k in keys:
+        if k in d and d[k] not in (None, ""):
+            return d[k]
+    return default
+
+
+def pick_money(dicts, keys, default=0.0):
+    for d in dicts:
+        if isinstance(d, dict):
+            for k in keys:
+                if d.get(k) not in (None, ""):
+                    return money(d[k])
+    return default
+
+
+def show_editor(df, **kwargs):
+    """st.data_editor that works on old and new Streamlit versions."""
+    try:
+        return st.data_editor(df, width="stretch", **kwargs)
+    except Exception:
+        return st.data_editor(df, use_container_width=True, **kwargs)
+
+
+# Voucher-type 
+_STOP_WORDS = {"pvt", "private", "ltd", "limited", "llp", "inc", "co", "company", "the", "and", "m", "s", "ms"}
+
+
+def _tokens(name: str):
+    return [t for t in re.findall(r"[a-z0-9]+", s(name).lower()) if t not in _STOP_WORDS]
+
+
+def names_match(a: str, b: str) -> bool:
+    ta, tb = _tokens(a), _tokens(b)
+    if not ta or not tb:
+        return False
+    ja, jb = "".join(ta), "".join(tb)
+    if ja == jb:
+        return True
+    if len(ja) >= 5 and len(jb) >= 5 and (ja in jb or jb in ja):
+        return True
+    sa, sb = set(ta), set(tb)
+    return len(sa & sb) / len(sa | sb) >= 0.6
+
+
+def _is_me(name: str, gstin: str) -> bool:
+    my_gstin = CFG["my_gstin"]
+    if my_gstin and re.sub(r"\s", "", s(gstin)).upper() == my_gstin:
+        return True
+    return any(names_match(name, mine) for mine in CFG["my_names"])
+
+
+def detect_kind(text: str) -> str:
+    t = s(text).lower()
+    if "credit" in t:
+        return "credit_note"
+    if "debit" in t:
+        return "debit_note"
+    if "sale" in t:
+        return "sales"
+    if "purchase" in t:
+        return "purchase"
+    return "invoice"
+
+
+def resolve_voucher(kind, seller, buyer):
+    """
+    seller / buyer are (name, gstin) tuples.
+    Returns (voucher_type, party_name, party_gstin, note).
+    """
+    seller_me = _is_me(*seller)
+    buyer_me = _is_me(*buyer)
+    note_kind = kind in ("credit_note", "debit_note")
+
+    if buyer_me and not seller_me:
+        vt = "Debit Note" if note_kind else "Purchase"
+        return vt, seller[0], seller[1], "You are the buyer on this document."
+    if seller_me and not buyer_me:
+        vt = "Credit Note" if note_kind else "Sales"
+        return vt, buyer[0], buyer[1], "You are the seller on this document."
+
+    # Could not identify
+    warn = "Could not match your business name/GSTIN on this document - please verify the voucher type."
+    if kind == "sales":
+        return "Sales", buyer[0], buyer[1], warn
+    if kind == "purchase":
+        return "Purchase", seller[0], seller[1], warn
+    if note_kind:
+        return "Debit Note", seller[0], seller[1], warn
+    return "Purchase", seller[0], seller[1], warn
+
+
+
+def _party(obj):
+    if isinstance(obj, dict):
+        name = pick(obj, "name", "legal_name", "trade_name", "company_name", default="")
+        gstin = pick(obj, "gstin", "gst_number", "gst_no", "GSTIN", default="")
+        return s(name), s(gstin)
+    if obj:
+        return s(obj), ""
+    return "", ""
+
+
+def normalize_invoice(raw: dict, filename: str):
+    """Returns (summary_row_dict, [item_row_dict, ...])."""
+    seller = _party(pick(raw, "seller", "supplier", "vendor", "from"))
+    if not seller[0]:
+        seller = (
+            s(pick(raw, "seller_name", "supplier_name", "vendor_name", default="")),
+            s(pick(raw, "seller_gstin", "supplier_gstin", "vendor_gstin", default="")),
+        )
+    buyer = _party(pick(raw, "buyer", "customer", "bill_to", "recipient", "to"))
+    if not buyer[0]:
+        buyer = (
+            s(pick(raw, "buyer_name", "customer_name", "bill_to_name", default="")),
+            s(pick(raw, "buyer_gstin", "customer_gstin", "bill_to_gstin", default="")),
+        )
+
+    totals = raw.get("printed_totals") if isinstance(raw.get("printed_totals"), dict) else {}
+    srcs = [totals, raw]
+    taxable = pick_money(srcs, ("taxable_total", "taxable_value", "taxable_amount", "subtotal"))
+    cgst = pick_money(srcs, ("cgst", "cgst_amount"))
+    sgst = pick_money(srcs, ("sgst", "sgst_amount"))
+    igst = pick_money(srcs, ("igst", "igst_amount"))
+    total = pick_money(srcs, ("grand_total", "total_amount", "invoice_total", "total"))
+
+    invoice_number = s(pick(raw, "invoice_number", "invoice_no", "bill_number", "document_number", default=""))
+    date_raw = s(pick(raw, "invoice_date", "date", "bill_date", default=""))
+    dt = parse_date(date_raw)
+    invoice_date = dt.strftime("%Y-%m-%d") if dt else date_raw
+
+    items = []
+    for it in pick(raw, "lines", "items", "line_items", default=[]) or []:
+        if not isinstance(it, dict):
+            continue
+        qty = to_float(pick(it, "quantity", "qty", default=1), 1.0) or 1.0
+        amount = pick_money([it], ("taxable_amount", "line_amount", "amount", "taxable_value"))
+        rate = pick_money([it], ("rate", "unit_price", "price"))
+        if rate == 0 and amount > 0 and qty > 0:
+            rate = round(amount / qty, 2)
+        items.append(
+            {
+                "Source File": filename,
+                "Invoice Number": invoice_number,
+                "Item Description": s(pick(it, "description", "item_description", "name", "item", default="")),
+                "HSN/SAC": s(pick(it, "hsn_sac", "hsn", "sac", default="")),
+                "Quantity": qty,
+                "Unit": normalize_unit(pick(it, "unit", "uom", default="nos")),
+                "Unit Price (₹)": rate,
+                "Line Amount (₹)": amount,
+            }
+        )
+
+    if taxable == 0 and items:
+        taxable = round(sum(i["Line Amount (₹)"] for i in items), 2)
+    if total == 0:
+        total = round(taxable + cgst + sgst + igst, 2)
+
+    kind = detect_kind(pick(raw, "document_kind", "document_type", "voucher_type", "type", default="invoice"))
+    vt, party_name, party_gstin, note = resolve_voucher(kind, seller, buyer)
+
+    if not seller[0] and not buyer[0]:
+        explicit = s(pick(raw, "voucher_type", default=""))
+        if explicit.title() in VOUCHER_TYPES:
+            vt = explicit.title()
+            note = "Voucher type taken from the file."
+
+    summary = {
+        "Source File": filename,
+        "Voucher Type": vt,
+        "Party Name": party_name or "Unknown Party",
+        "Party GSTIN": party_gstin,
+        "Invoice Number": invoice_number,
+        "Invoice Date": invoice_date,
+        "Taxable Value (₹)": taxable,
+        "CGST (₹)": cgst,
+        "SGST (₹)": sgst,
+        "IGST (₹)": igst,
+        "Invoice Total (₹)": total,
+        "Detection Note": note,
+    }
+    return summary, items
+
+
+
+def _invoices_from_json_obj(data):
+    if isinstance(data, dict):
+        if isinstance(data.get("invoices"), list):
+            return [d for d in data["invoices"] if isinstance(d, dict)]
+        return [data]
+    if isinstance(data, list):
+        return [d for d in data if isinstance(d, dict)]
+    return []
+
+
+def parse_json_file(file_bytes: bytes):
+    data = json.loads(file_bytes.decode("utf-8-sig"))
+    return _invoices_from_json_obj(data)
+
+
+def _parse_gemini_text(text: str):
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return _invoices_from_json_obj(json.loads(text))
+
+
+EXTRACTION_PROMPT = """
+You are an expert Indian accounts clerk. Read this document. It may contain ONE or SEVERAL
+tax invoices, bills, credit notes or debit notes. Return ONLY valid JSON in exactly this shape:
+
+{
+  "invoices": [
+    {
+      "document_kind": "invoice | credit_note | debit_note",
+      "seller_name": "Name of the business that ISSUED the document (letterhead / supplier)",
+      "seller_gstin": "15-character GSTIN of the seller or empty string",
+      "buyer_name": "Name in Bill To / Buyer / Consignee",
+      "buyer_gstin": "15-character GSTIN of the buyer or empty string",
+      "invoice_number": "Invoice / Bill / Note number exactly as printed",
+      "invoice_date": "YYYY-MM-DD",
+      "taxable_value": 0.0,
+      "cgst": 0.0,
+      "sgst": 0.0,
+      "igst": 0.0,
+      "total_amount": 0.0,
+      "items": [
+        {
+          "description": "Item or charge description",
+          "hsn_sac": "HSN/SAC code or empty string",
+          "quantity": 1.0,
+          "unit": "nos",
+          "unit_price": 0.0,
+          "line_amount": 0.0
+        }
+      ]
+    }
+  ]
+}
+
+Rules:
+- document_kind: use credit_note if the title says Credit Note, debit_note if it says Debit Note, otherwise invoice.
+- seller is who issued the document; buyer is who it is billed to. Never swap them.
+- Numbers must be plain numbers: no currency symbols, no commas, no units (quantity is "400", not "400 nos").
+- line_amount is the taxable amount of that line AFTER discount and BEFORE GST.
+- Include extra charges (freight, packing, P&F, installation) as separate items when they are charged before tax.
+- If GST is shown per line, add them up into the invoice-level cgst / sgst / igst.
+- CGST+SGST apply for same-state supply (then igst = 0). IGST applies for inter-state supply (then cgst = sgst = 0).
+- total_amount is the final payable grand total printed on the document (after round off).
+- Convert invoice_date to YYYY-MM-DD.
+- Do not invent data. Use "" for unknown text and 0.0 for unknown numbers.
+"""
+
+
+@st.cache_data(show_spinner=False)
+def _call_gemini_api(file_bytes: bytes, suffix: str, key: str):
+    """Returns a list of raw invoice dicts extracted by Gemini."""
+    client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=90000))
+
+    mime = MIME_TYPE_MAP.get(suffix)
+    if not mime:
+        raise ValueError(f"Unsupported file format: {suffix}")
+    file_part = types.Part.from_bytes(data=file_bytes, mime_type=mime)
+
+    def _is_retryable(msg: str) -> bool:
+        keys = ("429", "500", "503", "504", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE", "timed out", "timeout")
+        return any(k.lower() in msg.lower() for k in keys)
+
+    errors = []
+    for model_name in MODELS_TO_TRY:
+        use_thinking = True
+        for attempt in range(3):
+            try:
+                cfg = dict(response_mime_type="application/json", max_output_tokens=16384)
+                if use_thinking:
+                    cfg["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[file_part, EXTRACTION_PROMPT],
+                    config=types.GenerateContentConfig(**cfg),
+                )
+                text = (response.text or "").strip() if response else ""
+                if not text:
+                    errors.append(f"{model_name}: empty response")
+                    continue
+
+                invoices = _parse_gemini_text(text)
+                if invoices:
+                    return invoices
+                errors.append(f"{model_name}: no invoices found in response")
+            except json.JSONDecodeError as e:
+                errors.append(f"{model_name}: invalid JSON ({e})")
+                continue
+            except Exception as e:
+                msg = str(e)
+                errors.append(f"{model_name}: {msg[:250]}")
+                if use_thinking and "thinking" in msg.lower():
+                    use_thinking = False  # model/SDK rejects it: retry without
+                    continue
+                if _is_retryable(msg):
+                    time.sleep(2 ** attempt)
+                    continue
+                break
+
+    raise RuntimeError("Gemini failed:\n" + "\n".join(errors))
+
+
+def extract_file(file_bytes: bytes, filename: str, key: str):
+    suffix = Path(filename).suffix.lower()
+    try:
+        raws = parse_json_file(file_bytes) if suffix == ".json" else _call_gemini_api(file_bytes, suffix, key)
+    except Exception as e:
+        st.error(f"Error processing {filename}: {e}")
+        return [], []
+
+    summaries, items = [], []
+    for raw in raws:
+        summary, item_rows = normalize_invoice(raw, filename)
+        summaries.append(summary)
+        items.extend(item_rows)
+    if not summaries:
+        st.warning(f"No invoice data found in {filename}.")
+    return summaries, items
+
+
+
+def prepare_items(records):
+    out = []
+    for it in records:
+        desc = s(it.get("Item Description"))
+        amount = money(it.get("Line Amount (₹)"))
+        if not desc or amount <= 0:
+            continue
+        qty = to_float(it.get("Quantity", 1), 1.0) or 1.0
+        unit = normalize_unit(it.get("Unit"))
+        rate = money(it.get("Unit Price (₹)"))
+        if rate <= 0 or abs(rate * qty - amount) > 0.5:
+            rate = round(amount / qty, 2)
+        out.append({"desc": desc[:100], "qty": qty, "unit": unit, "rate": rate, "amount": amount})
+    return out
+
+
+def match_items(items_df, row: dict, file_row_count: int):
+    if items_df is None or items_df.empty or "Source File" not in items_df.columns:
+        return []
+    df = items_df[items_df["Source File"].astype(str) == s(row.get("Source File"))]
+    if "Invoice Number" in df.columns:
+        matched = df[df["Invoice Number"].astype(str).str.strip() == s(row.get("Invoice Number"))]
+        if len(matched) or file_row_count > 1:
+            df = matched
+    return prepare_items(df.to_dict("records"))
+
+
+def compute_amounts(row: dict, items: list):
+    cgst = money(row.get("CGST (₹)"))
+    sgst = money(row.get("SGST (₹)"))
+    igst = money(row.get("IGST (₹)"))
+    taxable = money(row.get("Taxable Value (₹)"))
+    items_sum = round(sum(i["amount"] for i in items), 2)
+    base = items_sum if items else taxable
+    tax_total = round(cgst + sgst + igst, 2)
+    total = money(row.get("Invoice Total (₹)"))
+    if total <= 0:
+        total = round(base + tax_total, 2)
+    round_off = round(total - base - tax_total, 2)
+    return {
+        "base": base, "cgst": cgst, "sgst": sgst, "igst": igst,
+        "tax_total": tax_total, "total": total, "round_off": round_off,
+        "items_sum": items_sum, "taxable": taxable,
+    }
+
+
+def validate_row(row: dict, items: list):
+    errors, warnings = [], []
+    vt = s(row.get("Voucher Type"))
+    if vt not in VOUCHER_RULES:
+        errors.append("Voucher type must be Purchase, Sales, Credit Note or Debit Note")
+    if not s(row.get("Party Name")) or s(row.get("Party Name")) == "Unknown Party":
+        errors.append("Party name is missing")
+    if not s(row.get("Invoice Number")):
+        errors.append("Invoice number is missing")
+    inv_dt = parse_date(row.get("Invoice Date"))
+    if inv_dt is None:
+        errors.append("Invoice date is missing or not understood")
+    else:
+        fy_from, fy_to = parse_date(CFG.get("fy_from")), parse_date(CFG.get("fy_to"))
+        if fy_from and inv_dt < fy_from:
+            errors.append(f"Invoice date {inv_dt:%d-%m-%Y} is before your Tally books start ({fy_from:%d-%m-%Y})")
+        if fy_to and inv_dt > fy_to:
+            errors.append(f"Invoice date {inv_dt:%d-%m-%Y} is after your Tally books end ({fy_to:%d-%m-%Y})")
+
+    a = compute_amounts(row, items)
+    if a["total"] <= 0:
+        errors.append("Invoice total is zero")
+    elif abs(a["round_off"]) > MAX_ROUND_OFF:
+        errors.append(
+            f"Totals do not add up: items/taxable ₹{a['base']:.2f} + tax ₹{a['tax_total']:.2f} "
+            f"≠ total ₹{a['total']:.2f} (difference ₹{a['round_off']:.2f})"
+        )
+
+    if items and abs(a["items_sum"] - a["taxable"]) > 1.0 and a["taxable"] > 0:
+        warnings.append(f"Line items total ₹{a['items_sum']:.2f} differs from taxable value ₹{a['taxable']:.2f}")
+    if a["igst"] > 0 and (a["cgst"] > 0 or a["sgst"] > 0):
+        warnings.append("Both IGST and CGST/SGST are present")
+    if abs(a["cgst"] - a["sgst"]) > 0.01:
+        warnings.append("CGST and SGST amounts differ")
+    gstin = s(row.get("Party GSTIN")).upper()
+    if gstin and not GSTIN_RE.match(gstin):
+        warnings.append("Party GSTIN format looks wrong")
+    if "⚠" in s(row.get("Detection Note")):
+        warnings.append("Voucher type was guessed - please verify")
+    return errors, warnings
+
+
+def voucher_key(row: dict) -> str:
+    return "|".join(
+        [s(row.get("Voucher Type")), s(row.get("Party Name")).lower(), s(row.get("Invoice Number")), s(row.get("Invoice Date"))]
+    )
+
+
+# ----------------------------------------------------------------------------
+# Tally XML
+# ----------------------------------------------------------------------------
+def _envelope(report_name: str, company_xml: str, messages_xml: str) -> str:
+    return f"""<ENVELOPE>
+    <HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>
+    <BODY>
+        <IMPORTDATA>
+            <REQUESTDESC>
+                <REPORTNAME>{report_name}</REPORTNAME>
+                <STATICVARIABLES>
+                    <SVCURRENTCOMPANY>{company_xml}</SVCURRENTCOMPANY>
+                </STATICVARIABLES>
+            </REQUESTDESC>
+            <REQUESTDATA>{messages_xml}</REQUESTDATA>
+        </IMPORTDATA>
+    </BODY>
+</ENVELOPE>"""
+
+
+def fy_bounds(date_value, cfg=None):
+    if cfg:
+        f, t_ = parse_date(cfg.get("fy_from")), parse_date(cfg.get("fy_to"))
+        if f and t_:
+            return f.strftime("%Y%m%d"), t_.strftime("%Y%m%d")
+    dt = parse_date(date_value)
+    if not dt:
+        return None, None
+    y = dt.year if dt.month >= 4 else dt.year - 1
+    return f"{y}0401", f"{y + 1}0331"
+
+
+def _standard_envelope(report_id: str, company_xml: str, messages_xml: str, fy_from=None, fy_to=None) -> str:
+    """The documented  Import / Data / <report>  envelope, with the period set explicitly."""
+    period = ""
+    if fy_from and fy_to:
+        period = f"<SVFROMDATE>{fy_from}</SVFROMDATE><SVTODATE>{fy_to}</SVTODATE>"
+    return f"""<ENVELOPE>
+    <HEADER>
+        <VERSION>1</VERSION>
+        <TALLYREQUEST>Import</TALLYREQUEST>
+        <TYPE>Data</TYPE>
+        <ID>{report_id}</ID>
+    </HEADER>
+    <BODY>
+        <DESC>
+            <STATICVARIABLES>
+                <SVCURRENTCOMPANY>{company_xml}</SVCURRENTCOMPANY>{period}
+            </STATICVARIABLES>
+        </DESC>
+        <DATA>{messages_xml}</DATA>
+    </BODY>
+</ENVELOPE>"""
+
+
+def generate_tally_xml(row: dict, items: list, cfg: dict, variant: int = 1):
+    vt = s(row.get("Voucher Type")) or "Purchase"
+    rule = VOUCHER_RULES[vt]
+    party_dr = rule["party_dr"]
+
+    # Tally sign convention:  Debit  -==> ISDEEMEDPOSITIVE=Yes and NEGATIVE amount
+    #                        Credit -==> ISDEEMEDPOSITIVE=No  and POSITIVE amount
+    acct_sign = 1 if party_dr else -1      
+    party_pos = "Yes" if party_dr else "No"
+    acct_pos = "No" if party_dr else "Yes"
+
+    def amt(sign, value):
+        return f"{sign * value:.2f}"
+
+    party_name = xml_escape(row.get("Party Name"))
+    party_gstin = xml_escape(row.get("Party GSTIN"))
+    inv_no = xml_escape(row.get("Invoice Number"))
+    inv_date = tally_date(row.get("Invoice Date"))
+    company_xml = xml_escape(cfg["company"])
+    vt_xml = xml_escape(vt)
+    source_file = xml_escape(row.get("Source File"))
+
+    a = compute_amounts(row, items)
+    is_purchase_side = rule["account"] == "purchase"
+    account_ledger = xml_escape(cfg["purchase_ledger"] if is_purchase_side else cfg["sales_ledger"])
+    account_parent = "Purchase Accounts" if is_purchase_side else "Sales Accounts"
+    tax_names = [xml_escape(n) for n in cfg["input" if rule["tax"] == "input" else "output"]]
+    tax_values = [a["cgst"], a["sgst"], a["igst"]]
+    round_ledger = xml_escape(cfg["round_off_ledger"])
+
+    msg = '<TALLYMESSAGE xmlns:UDF="TallyUDF">{}</TALLYMESSAGE>'
+
+    units = {"nos"} | {i["unit"] for i in items}
+    masters = "".join(
+        msg.format(f'<UNIT ACTION="Create" NAME="{xml_escape(u)}"><NAME>{xml_escape(u)}</NAME>'
+                   f'<ISSIMPLEUNIT>Yes</ISSIMPLEUNIT></UNIT>')
+        for u in sorted(units)
+    )
+
+    is_cash = party_name.lower() == "cash"
+    if not is_cash:
+        gstin_xml = f"<PARTYGSTIN>{party_gstin}</PARTYGSTIN>" if party_gstin else ""
+        masters += msg.format(
+            f'<LEDGER ACTION="Create" NAME="{party_name}"><NAME>{party_name}</NAME>'
+            f'<PARENT>{rule["group"]}</PARENT><ISBILLWISEON>Yes</ISBILLWISEON>{gstin_xml}</LEDGER>'
+        )
+
+    masters += msg.format(
+        f'<LEDGER ACTION="Create" NAME="{account_ledger}"><NAME>{account_ledger}</NAME>'
+        f'<PARENT>{account_parent}</PARENT></LEDGER>'
+    )
+
+    for name, value in zip(tax_names, tax_values):
+        if value > 0:
+            masters += msg.format(
+                f'<LEDGER ACTION="Create" NAME="{name}"><NAME>{name}</NAME>'
+                f'<PARENT>Duties &amp; Taxes</PARENT><TAXTYPE>GST</TAXTYPE></LEDGER>'
+            )
+
+    if abs(a["round_off"]) >= 0.005:
+        masters += msg.format(
+            f'<LEDGER ACTION="Create" NAME="{round_ledger}"><NAME>{round_ledger}</NAME>'
+            f'<PARENT>Indirect Expenses</PARENT></LEDGER>'
+        )
+
+    inventory_xml = ""
+    for it in items:
+        desc = xml_escape(it["desc"])
+        unit = xml_escape(it["unit"])
+        masters += msg.format(
+            f'<STOCKITEM ACTION="Create" NAME="{desc}"><NAME>{desc}</NAME>'
+            f'<BASEUNITS>{unit}</BASEUNITS></STOCKITEM>'
+        )
+        inventory_xml += f"""
+                    <INVENTORYALLOCATIONS.LIST>
+                        <STOCKITEMNAME>{desc}</STOCKITEMNAME>
+                        <ISDEEMEDPOSITIVE>{acct_pos}</ISDEEMEDPOSITIVE>
+                        <RATE>{it['rate']:.2f}/{unit}</RATE>
+                        <AMOUNT>{amt(acct_sign, it['amount'])}</AMOUNT>
+                        <ACTUALQTY>{fmt_qty(it['qty'])} {unit}</ACTUALQTY>
+                        <BILLEDQTY>{fmt_qty(it['qty'])} {unit}</BILLEDQTY>
+                    </INVENTORYALLOCATIONS.LIST>"""
+
+    # ---------------- Voucher entries ----------------
+    bill_alloc = ""
+    if not is_cash:
+        bill_alloc = f"""
+                    <BILLALLOCATIONS.LIST>
+                        <NAME>{inv_no}</NAME>
+                        <BILLTYPE>New Ref</BILLTYPE>
+                        <AMOUNT>{amt(-acct_sign, a['total'])}</AMOUNT>
+                    </BILLALLOCATIONS.LIST>"""
+
+    body = f"""
+                <ALLLEDGERENTRIES.LIST>
+                    <LEDGERNAME>{party_name}</LEDGERNAME>
+                    <ISDEEMEDPOSITIVE>{party_pos}</ISDEEMEDPOSITIVE>
+                    <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
+                    <AMOUNT>{amt(-acct_sign, a['total'])}</AMOUNT>{bill_alloc}
+                </ALLLEDGERENTRIES.LIST>
+                <ALLLEDGERENTRIES.LIST>
+                    <LEDGERNAME>{account_ledger}</LEDGERNAME>
+                    <ISDEEMEDPOSITIVE>{acct_pos}</ISDEEMEDPOSITIVE>
+                    <AMOUNT>{amt(acct_sign, a['base'])}</AMOUNT>{inventory_xml}
+                </ALLLEDGERENTRIES.LIST>"""
+
+    for name, value in zip(tax_names, tax_values):
+        if value > 0:
+            body += f"""
+                <ALLLEDGERENTRIES.LIST>
+                    <LEDGERNAME>{name}</LEDGERNAME>
+                    <ISDEEMEDPOSITIVE>{acct_pos}</ISDEEMEDPOSITIVE>
+                    <AMOUNT>{amt(acct_sign, value)}</AMOUNT>
+                </ALLLEDGERENTRIES.LIST>"""
+
+    ro = a["round_off"]
+    if abs(ro) >= 0.005:
+        ro_pos = acct_pos if ro > 0 else party_pos
+        body += f"""
+                <ALLLEDGERENTRIES.LIST>
+                    <LEDGERNAME>{round_ledger}</LEDGERNAME>
+                    <ISDEEMEDPOSITIVE>{ro_pos}</ISDEEMEDPOSITIVE>
+                    <AMOUNT>{amt(acct_sign, ro)}</AMOUNT>
+                </ALLLEDGERENTRIES.LIST>"""
+
+    objview_attr = ' OBJVIEW="Accounting Voucher View"' if variant < 3 else ""
+    view_tags = (
+        "<PERSISTEDVIEW>Accounting Voucher View</PERSISTEDVIEW>\n            <ISINVOICE>No</ISINVOICE>"
+        if variant < 3 else ""
+    )
+    vnum_tag = f"<VOUCHERNUMBER>{inv_no}</VOUCHERNUMBER>" if variant == 1 else ""
+    refdate_tag = f"<REFERENCEDATE>{inv_date}</REFERENCEDATE>" if variant < 3 else ""
+
+    voucher_inner = msg.format(f"""
+        <VOUCHER ACTION="Create"{objview_attr} VCHTYPE="{vt_xml}">
+            <DATE>{inv_date}</DATE>
+            {refdate_tag}
+            <VOUCHERTYPENAME>{vt_xml}</VOUCHERTYPENAME>
+            <REFERENCE>{inv_no}</REFERENCE>
+            {vnum_tag}
+            <PARTYLEDGERNAME>{party_name}</PARTYLEDGERNAME>
+            {view_tags}
+            <NARRATION>Imported by Bill AI Agent from {source_file}</NARRATION>{body}
+        </VOUCHER>""")
+
+    if variant == 1:
+        voucher_xml = _envelope("Vouchers", company_xml, voucher_inner)
+    else:
+        fy_from, fy_to = fy_bounds(row.get("Invoice Date"), cfg)
+        voucher_xml = _standard_envelope("Vouchers", company_xml, voucher_inner, fy_from, fy_to)
+
+    return _envelope("All Masters", company_xml, masters), voucher_xml
+
+
+def _post(server_url: str, xml: str):
+    return requests.post(
+        server_url,
+        data=xml.encode("utf-8"),
+        headers={"Content-Type": "application/xml"},
+        timeout=25,
+    )
+
+
+def _tally_count(text: str, tag: str) -> int:
+    m = re.search(rf"<{tag}>(\d+)</{tag}>", text)
+    return int(m.group(1)) if m else 0
+
+
+def tally_error_hint(text: str) -> str:
+    low = text.lower()
+    if "date" in low and any(w in low for w in ("missing", "range", "period", "financial", "invalid")):
+        return (
+            " | WHAT TO CHECK: (1) the invoice date must fall inside the company's financial year "
+            "(in Tally: Alt+F3 > Alter Company, check 'Financial year beginning from' / 'Books beginning from'); "
+            "(2) Tally must be sitting at the Gateway of Tally - close any open voucher, report or dialog; "
+            "(3) this voucher may already exist (same number) - search the Day Book; "
+            "(4) open the file tally.imp in your TallyPrime folder - it logs the exact reason for every rejected import."
+        )
+    if "ledger" in low and any(w in low for w in ("not found", "does not exist", "not exist")):
+        return " | WHAT TO CHECK: a ledger name does not exist in Tally and could not be auto-created."
+    if "do not match" in low or "total" in low:
+        return " | WHAT TO CHECK: voucher debit and credit totals differ - fix the amounts in 'Review and edit'."
+    if "duplicate" in low or "already exists" in low:
+        return " | WHAT TO CHECK: a voucher with this number already exists in Tally."
+    if "unit" in low or "stock item" in low:
+        return " | WHAT TO CHECK: the stock item already exists in Tally with a different base unit."
+    return ""
+
+
+_DATA_ERROR_WORDS = ("ledger", "do not match", "total", "stock item", "unit")
+
+
+def _read_voucher_response(text: str):
+    """Returns (ok, detail)."""
+    line_errors = [e.strip() for e in re.findall(r"<LINEERROR>(.*?)</LINEERROR>", text, re.DOTALL)]
+    if line_errors or _tally_count(text, "ERRORS") > 0 or _tally_count(text, "EXCEPTIONS") > 0:
+        return False, "; ".join(line_errors) if line_errors else text[:600]
+    if _tally_count(text, "CREATED") > 0 or _tally_count(text, "ALTERED") > 0:
+        return True, ""
+    return False, f"Voucher not created. Tally response: {text[:600]}"
+
+
+def push_to_tally(row: dict, items: list, cfg: dict):
+    url = cfg["url"]
+    try:
+        masters_xml, _ = generate_tally_xml(row, items, cfg, 1)
+        m_resp = _post(url, masters_xml)
+        master_errors = [
+            e.strip() for e in re.findall(r"<LINEERROR>(.*?)</LINEERROR>", m_resp.text, re.DOTALL)
+            if "already exists" not in e.lower()
+        ]
+        extra = f" | Master errors: {'; '.join(master_errors)}" if master_errors else ""
+
+        failures = []
+        for variant in (1, 2, 3):
+            _, voucher_xml = generate_tally_xml(row, items, cfg, variant)
+            resp = _post(url, voucher_xml)
+            if resp.status_code != 200:
+                return False, f"Tally returned HTTP {resp.status_code}"
+            ok, detail = _read_voucher_response(resp.text)
+            if ok:
+                note = "" if variant == 1 else f" (accepted using request format {variant})"
+                return True, (
+                    f"Pushed {row.get('Voucher Type')} #{row.get('Invoice Number')} "
+                    f"({row.get('Party Name')}) to TallyPrime.{note}"
+                )
+            failures.append(f"format {variant}: {detail}")
+            if any(w in detail.lower() for w in _DATA_ERROR_WORDS):
+                break  # real data problem, other formats will not help
+
+        first = failures[0].split(": ", 1)[1] if failures else ""
+        return False, "Tally Error: " + " || ".join(failures) + extra + tally_error_hint(first)
+    except Exception as e:
+        return False, f"Connection failed. Is TallyPrime running on {url} with the company open? Error: {e}"
+
+
+def test_tally_connection(cfg: dict):
+    xml = """<ENVELOPE>
+    <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>CompanyList</ID></HEADER>
+    <BODY><DESC>
+        <STATICVARIABLES><SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT></STATICVARIABLES>
+        <TDL><TDLMESSAGE>
+            <COLLECTION NAME="CompanyList"><TYPE>Company</TYPE><FETCH>Name</FETCH></COLLECTION>
+        </TDLMESSAGE></TDL>
+    </DESC></BODY>
+</ENVELOPE>"""
+    try:
+        r = _post(cfg["url"], xml)
+        if r.status_code != 200:
+            return False, f"Tally answered with HTTP {r.status_code}"
+        if cfg["company"].lower() in r.text.lower():
+            return True, f"Connected. Company '{cfg['company']}' is open in Tally."
+        return False, ("Connected to Tally, but the company name was not found. "
+                       "Open that company in TallyPrime or fix the name in the sidebar.")
+    except Exception as e:
+        return False, f"Cannot reach Tally at {cfg['url']}: {e}"
+
+
+
 def create_excel_workbook(summary_df: pd.DataFrame, items_df: pd.DataFrame):
     output = BytesIO()
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
@@ -280,90 +954,177 @@ def create_excel_workbook(summary_df: pd.DataFrame, items_df: pd.DataFrame):
         for ws in writer.book.worksheets:
             ws.freeze_panes = "A2"
             ws.auto_filter.ref = ws.dimensions
-
-            header_fill = PatternFill(
-                start_color="1F4E78", end_color="1F4E78", fill_type="solid"
-            )
+            header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
             header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-
             for cell in ws[1]:
                 cell.fill = header_fill
                 cell.font = header_font
-                cell.alignment = Alignment(
-                    horizontal="center", vertical="center"
-                )
-
+                cell.alignment = Alignment(horizontal="center", vertical="center")
             for col in ws.columns:
                 max_len = max(len(str(cell.value or "")) for cell in col)
-                col_letter = get_column_letter(col[0].column)
-                ws.column_dimensions[col_letter].width = max(max_len + 3, 12)
+                ws.column_dimensions[get_column_letter(col[0].column)].width = min(max(max_len + 3, 12), 60)
 
     output.seek(0)
     return output
 
 
-# File Upload UI
+
+ITEM_COLUMNS = [
+    "Source File", "Invoice Number", "Item Description", "HSN/SAC",
+    "Quantity", "Unit", "Unit Price (₹)", "Line Amount (₹)",
+]
+
+st.caption(
+    "Upload your invoices. The app reads them, decides Purchase / Sales / Credit Note / Debit Note, "
+    "checks the numbers and posts them to TallyPrime."
+)
+
 uploaded_files = st.file_uploader(
-    "Upload Files (PDF, Images, or JSON)",
-    type=["pdf", "png", "jpg", "jpeg", "json"],
+    "Upload invoices (PDF, image or JSON)",
+    type=["pdf", "png", "jpg", "jpeg", "webp", "json"],
     accept_multiple_files=True,
 )
 
+
+def _status_of(errors, warnings, key, push_log):
+    entry = push_log.get(key)
+    if errors:
+        return " Fix required"
+    if entry and entry["ok"]:
+        return " Pushed to Tally"
+    if entry and not entry["ok"]:
+        return "Push failed"
+    if warnings:
+        return " Check"
+    return "Ready"
+
+
 if uploaded_files:
-    if not api_key:
+    if not api_key and any(Path(f.name).suffix.lower() != ".json" for f in uploaded_files):
         st.error("Please enter your Gemini API Key in the sidebar or secrets.")
-    else:
-        parsed_summaries = []
-        parsed_items = []
+        st.stop()
 
-        with st.spinner("Processing files..."):
-            for uploaded in uploaded_files:
-                file_bytes = uploaded.getvalue()
-                result = extract_invoice_with_gemini_cached(
-                    file_bytes, uploaded.name, uploaded.type, api_key
+    parsed_summaries, parsed_items = [], []
+    progress = st.progress(0, text="Reading invoices...")
+    for idx, uploaded in enumerate(uploaded_files):
+        progress.progress(
+            idx / len(uploaded_files),
+            text=f"Step 1/3 - Extracting ({idx + 1}/{len(uploaded_files)}): {uploaded.name}...",
+        )
+        sums, itms = extract_file(uploaded.getvalue(), uploaded.name, api_key)
+        parsed_summaries.extend(sums)
+        parsed_items.extend(itms)
+    progress.empty()
+
+    if not parsed_summaries:
+        st.stop()
+
+    st.success(f"Extracted {len(parsed_summaries)} document(s)")
+
+    push_log = st.session_state.setdefault("push_log", {})
+    base_items_df = pd.DataFrame(parsed_items) if parsed_items else pd.DataFrame(columns=ITEM_COLUMNS)
+    base_counts = pd.Series([r["Source File"] for r in parsed_summaries]).value_counts().to_dict()
+
+    needs_attention = False
+    pending = []
+    for srow in parsed_summaries:
+        items = match_items(base_items_df, srow, base_counts.get(srow["Source File"], 1))
+        errors, warnings = validate_row(srow, items)
+        key = voucher_key(srow)
+        if errors or (warnings and not push_warnings):
+            needs_attention = True
+        if auto_push and not errors and key not in push_log and (push_warnings or not warnings):
+            pending.append((srow, items, key))
+
+    if pending:
+        with st.spinner("Step 2/3 - Checking TallyPrime connection..."):
+            tally_ok, tally_msg = test_tally_connection(CFG)
+        if not tally_ok:
+            st.error(f"Auto-push skipped. {tally_msg}")
+        else:
+            with st.spinner(f"Step 3/3 - Pushing {len(pending)} voucher(s) to TallyPrime..."):
+                for srow, items, key in pending:
+                    ok, message = push_to_tally(srow, items, CFG)
+                    push_log[key] = {"ok": ok, "message": message}
+
+    
+    with st.expander("Review and edit extracted data", expanded=needs_attention):
+        st.subheader("Extracted Invoices")
+        edited_summary = show_editor(
+            pd.DataFrame(parsed_summaries),
+            num_rows="dynamic",
+            key="summary_editor",
+            column_config={
+                "Voucher Type": st.column_config.SelectboxColumn(
+                    "Voucher Type", options=VOUCHER_TYPES, required=True
                 )
+            },
+        )
+        st.subheader("Extracted Line Items")
+        edited_items = show_editor(base_items_df, num_rows="dynamic", key="items_editor")
 
-                if result:
-                    parsed_summaries.append(
-                        {k: v for k, v in result.items() if not k.startswith("_")}
-                    )
-                    for item in result.get("_items", []):
-                        parsed_items.append(item)
+    
+    file_counts = edited_summary["Source File"].astype(str).value_counts().to_dict()
+    ready_rows, check_rows = [], []
+    for _, srow in edited_summary.iterrows():
+        rd = srow.to_dict()
+        items = match_items(edited_items, rd, file_counts.get(s(rd.get("Source File")), 1))
+        errors, warnings = validate_row(rd, items)
+        key = voucher_key(rd)
+        status = _status_of(errors, warnings, key, push_log)
+        entry = push_log.get(key)
+        issues = errors + warnings
+        if entry:
+            issues = [entry["message"]] + issues
+        if not errors:
+            ready_rows.append((rd, items, key))
+        check_rows.append(
+            {
+                "Source File": s(rd.get("Source File")),
+                "Invoice": s(rd.get("Invoice Number")),
+                "Party": s(rd.get("Party Name")),
+                "Voucher Type": s(rd.get("Voucher Type")),
+                "Total (₹)": money(rd.get("Invoice Total (₹)")),
+                "Status": status,
+                "Details": " | ".join(issues),
+            }
+        )
 
-        if parsed_summaries:
-            st.success("Parsing is successful")
+    st.subheader("Result")
+    st.dataframe(pd.DataFrame(check_rows), hide_index=True)
 
-            st.subheader("Extracted Invoice")
-            summary_df = pd.DataFrame(parsed_summaries)
-            edited_summary = st.data_editor(
-                summary_df, num_rows="dynamic", use_container_width=True
-            )
+    if needs_attention and auto_push:
+        st.info(
+            "Some rows were not auto-pushed because of errors or a guessed voucher type. "
+            "Open 'Review and edit', correct them, then click 'Push to Tally' below."
+        )
 
-            st.subheader("Extracted Line Items")
-            items_df = (
-                pd.DataFrame(parsed_items)
-                if parsed_items
-                else pd.DataFrame(
-                    columns=[
-                        "Source File",
-                        "Item Description",
-                        "HSN/SAC",
-                        "Quantity",
-                        "Unit Price (₹)",
-                        "Line Amount (₹)",
-                    ]
-                )
-            )
-            edited_items = st.data_editor(
-                items_df, num_rows="dynamic", use_container_width=True
-            )
+    
+    col1, col2, col3 = st.columns([1, 1, 1])
+    with col1:
+        excel_data = create_excel_workbook(edited_summary, edited_items)
+        st.download_button(
+            label="Download Excel Report",
+            data=excel_data.getvalue(),
+            file_name="bills_summary.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
+    with col2:
+        allow_repush = st.checkbox("Allow re-pushing vouchers already pushed", value=False)
+    with col3:
+        push_clicked = st.button("Push to Tally", type="primary")
 
-            excel_data = create_excel_workbook(edited_summary, edited_items)
-
-            st.download_button(
-                label="Download Excel Report",
-                data=excel_data.getvalue(),
-                file_name="bills_summary.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-            )
+    if push_clicked:
+        todo = [(rd, it, k) for rd, it, k in ready_rows if allow_repush or not (push_log.get(k) or {}).get("ok")]
+        if not todo:
+            st.warning("Nothing to push: every valid row is already pushed, or has errors.")
+        else:
+            tally_ok, tally_msg = test_tally_connection(CFG)
+            if not tally_ok:
+                st.error(tally_msg)
+            else:
+                with st.spinner("Pushing vouchers to TallyPrime..."):
+                    for rd, items, key in todo:
+                        ok, message = push_to_tally(rd, items, CFG)
+                        push_log[key] = {"ok": ok, "message": message}
+                        (st.success if ok else st.error)(message)
