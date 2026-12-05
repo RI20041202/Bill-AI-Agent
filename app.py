@@ -15,16 +15,10 @@ from openai import OpenAI
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from config_store import config_path, load_user_config, save_user_config
+
 
 st.set_page_config(page_title="Purchase Bill Agent", layout="wide")
-st.title("Purchase Bill AI Agent")
-
-PRODUCTION_MODEL = os.getenv("OPENAI_MODEL", "").strip() or "gpt-6-luna"
-try:
-    if PRODUCTION_MODEL == "gpt-6-luna":
-        PRODUCTION_MODEL = st.secrets.get("OPENAI_MODEL", PRODUCTION_MODEL) or PRODUCTION_MODEL
-except Exception:
-    pass
 
 MIME_TYPE_MAP = {
     ".pdf": "application/pdf",
@@ -61,10 +55,22 @@ DATE_FORMATS = (
 
 GSTIN_RE = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$")
 
+CONFIG_KEY_MAP = {
+    "OPENAI_API_KEY": "openai_api_key",
+    "OPENAI_MODEL": "openai_model",
+    "MY_BUSINESS_NAMES": "my_business_names",
+    "MY_GSTIN": "my_gstin",
+    "TALLY_FY_FROM": "tally_fy_from",
+    "TALLY_FY_TO": "tally_fy_to",
+}
+
 
 def _get_setting(name: str, default: str = "") -> str:
-    """Read a setting from environment variables, then Streamlit secrets."""
+    """Read env, then user_config.json, then Streamlit secrets."""
     val = os.getenv(name, "")
+    if not val:
+        cfg_key = CONFIG_KEY_MAP.get(name, name.lower())
+        val = str(load_user_config().get(cfg_key, "") or "")
     if not val:
         try:
             val = st.secrets.get(name, "")
@@ -73,8 +79,121 @@ def _get_setting(name: str, default: str = "") -> str:
     return str(val or default)
 
 
+def _render_first_run_setup(existing: dict) -> None:
+    st.title("Purchase Bill AI Agent — First-time setup")
+    st.write(
+        "Enter your settings once. They are saved next to the app as "
+        f"`{config_path().name}` and will not be asked again on this PC."
+    )
+    st.caption(f"Config file: `{config_path()}`")
 
-api_key = os.getenv("OPENAI_API_KEY", "")
+    with st.form("first_run_setup"):
+        st.subheader("OpenAI")
+        api_key_in = st.text_input(
+            "OpenAI API Key",
+            value=existing.get("openai_api_key", ""),
+            type="password",
+            help="Required for PDF / image invoice extraction.",
+        )
+        model_in = st.text_input(
+            "OpenAI Model",
+            value=existing.get("openai_model") or "gpt-6-luna",
+        )
+
+        st.subheader("TallyPrime")
+        company_in = st.text_input(
+            "Tally Company Name",
+            value=existing.get("tally_company") or "Enterprise-Infotech",
+        )
+        url_in = st.text_input(
+            "Tally Server URL",
+            value=existing.get("tally_url") or "http://localhost:9000",
+        )
+        gstin_in = st.text_input(
+            "Your GSTIN",
+            value=existing.get("my_gstin", ""),
+            help="Used to detect whether you are the buyer or seller on an invoice.",
+        )
+        names_in = st.text_input(
+            "Extra business names (comma-separated)",
+            value=existing.get("my_business_names", ""),
+            help="Optional aliases that also identify your company on invoices.",
+        )
+        fy_from_in = st.text_input(
+            "Financial year from (YYYYMMDD)",
+            value=existing.get("tally_fy_from", ""),
+            placeholder="20250401",
+        )
+        fy_to_in = st.text_input(
+            "Financial year to (YYYYMMDD)",
+            value=existing.get("tally_fy_to", ""),
+            placeholder="20260331",
+        )
+
+        st.subheader("Defaults")
+        confidence_in = st.slider(
+            "Low confidence threshold",
+            min_value=0,
+            max_value=100,
+            value=int(existing.get("confidence_threshold") or 70),
+        )
+        auto_push_in = st.checkbox(
+            "Auto-push to Tally after extraction",
+            value=bool(existing.get("auto_push", True)),
+        )
+        push_warnings_in = st.checkbox(
+            "Also auto-push rows with warnings",
+            value=bool(existing.get("push_warnings", False)),
+        )
+
+        submitted = st.form_submit_button("Save and continue", type="primary")
+
+    if not submitted:
+        st.stop()
+
+    if not api_key_in.strip():
+        st.error("OpenAI API Key is required to finish setup.")
+        st.stop()
+
+    save_user_config(
+        {
+            "setup_complete": True,
+            "openai_api_key": api_key_in.strip(),
+            "openai_model": model_in.strip() or "gpt-6-luna",
+            "tally_company": company_in.strip() or "Enterprise-Infotech",
+            "tally_url": url_in.strip() or "http://localhost:9000",
+            "my_gstin": re.sub(r"\s", "", gstin_in).upper(),
+            "my_business_names": names_in.strip(),
+            "tally_fy_from": fy_from_in.strip(),
+            "tally_fy_to": fy_to_in.strip(),
+            "confidence_threshold": int(confidence_in),
+            "auto_push": bool(auto_push_in),
+            "push_warnings": bool(push_warnings_in),
+        }
+    )
+    st.success("Settings saved. Loading the app...")
+    st.rerun()
+
+
+user_cfg = load_user_config()
+force_setup = st.session_state.pop("force_setup", False)
+if force_setup or not user_cfg.get("setup_complete"):
+    _render_first_run_setup(user_cfg)
+
+st.title("Purchase Bill AI Agent")
+
+PRODUCTION_MODEL = (
+    os.getenv("OPENAI_MODEL", "").strip()
+    or str(user_cfg.get("openai_model") or "").strip()
+    or "gpt-6-luna"
+)
+try:
+    if PRODUCTION_MODEL == "gpt-6-luna":
+        PRODUCTION_MODEL = st.secrets.get("OPENAI_MODEL", PRODUCTION_MODEL) or PRODUCTION_MODEL
+except Exception:
+    pass
+
+api_key = os.getenv("OPENAI_API_KEY", "") or str(user_cfg.get("openai_api_key") or "")
 if not api_key:
     try:
         api_key = st.secrets["OPENAI_API_KEY"]
@@ -87,7 +206,7 @@ with st.sidebar:
         api_key = st.text_input(
             "OpenAI API Key",
             type="password",
-            help="Enter your API key if not configured in secrets.",
+            help="Enter your API key if not configured in first-time setup.",
         )
     else:
         st.success("API Key loaded")
@@ -96,23 +215,33 @@ with st.sidebar:
         "Low confidence threshold",
         min_value=0,
         max_value=100,
-        value=70,
+        value=int(user_cfg.get("confidence_threshold") or 70),
         help="Invoices at or below this score must be reviewed before Excel download / auto-push.",
     )
 
-    tally_company = st.text_input("Tally Company Name", value="Enterprise-Infotech")
-    tally_url = st.text_input("Tally Server URL", value="http://localhost:9000")
+    tally_company = st.text_input(
+        "Tally Company Name",
+        value=str(user_cfg.get("tally_company") or "Enterprise-Infotech"),
+    )
+    tally_url = st.text_input(
+        "Tally Server URL",
+        value=str(user_cfg.get("tally_url") or "http://localhost:9000"),
+    )
 
     auto_push = st.checkbox(
         "Auto-push to Tally after extraction",
-        value=True,
+        value=bool(user_cfg.get("auto_push", True)),
         help="Upload is all you do. Rows that pass every check are pushed automatically.",
     )
     push_warnings = st.checkbox(
         "Also auto-push rows with warnings",
-        value=False,
+        value=bool(user_cfg.get("push_warnings", False)),
         help="Off = rows where the voucher type was guessed wait for your confirmation.",
     )
+
+    if st.button("Edit first-time setup"):
+        st.session_state["force_setup"] = True
+        st.rerun()
 
     if st.button("Clear Cache & Reset"):
         st.cache_data.clear()
