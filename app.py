@@ -15,7 +15,7 @@ from openai import OpenAI
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from config_store import config_path, load_user_config, save_user_config
+from config_store import PRODUCTION_MODEL, config_path, load_user_config, save_user_config
 
 
 st.set_page_config(page_title="Purchase Bill Agent", layout="wide")
@@ -57,7 +57,6 @@ GSTIN_RE = re.compile(r"^\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]$")
 
 CONFIG_KEY_MAP = {
     "OPENAI_API_KEY": "openai_api_key",
-    "OPENAI_MODEL": "openai_model",
     "MY_BUSINESS_NAMES": "my_business_names",
     "MY_GSTIN": "my_gstin",
     "TALLY_FY_FROM": "tally_fy_from",
@@ -80,10 +79,11 @@ def _get_setting(name: str, default: str = "") -> str:
 
 
 def _render_first_run_setup(existing: dict) -> None:
-    st.title("Purchase Bill AI Agent — First-time setup")
+    st.title("Purchase Bill AI Agent — Setup")
     st.write(
         "Enter your settings once. They are saved next to the app as "
-        f"`{config_path().name}` and will not be asked again on this PC."
+        f"`{config_path().name}` and will not be asked again on this PC. "
+        "Use the sidebar later if you need to change them."
     )
     st.caption(f"Config file: `{config_path()}`")
 
@@ -95,10 +95,7 @@ def _render_first_run_setup(existing: dict) -> None:
             type="password",
             help="Required for PDF / image invoice extraction.",
         )
-        model_in = st.text_input(
-            "OpenAI Model",
-            value=existing.get("openai_model") or "gpt-6-luna",
-        )
+        st.caption(f"Extraction model is fixed to `{PRODUCTION_MODEL}`.")
 
         st.subheader("TallyPrime")
         company_in = st.text_input(
@@ -130,20 +127,13 @@ def _render_first_run_setup(existing: dict) -> None:
             placeholder="20260331",
         )
 
-        st.subheader("Defaults")
+        st.subheader("Review")
         confidence_in = st.slider(
             "Low confidence threshold",
             min_value=0,
             max_value=100,
             value=int(existing.get("confidence_threshold") or 70),
-        )
-        auto_push_in = st.checkbox(
-            "Auto-push to Tally after extraction",
-            value=bool(existing.get("auto_push", True)),
-        )
-        push_warnings_in = st.checkbox(
-            "Also auto-push rows with warnings",
-            value=bool(existing.get("push_warnings", False)),
+            help="Invoices at or below this score are flagged. Every invoice still needs a human Reviewed tick before Push to Tally.",
         )
 
         submitted = st.form_submit_button("Save and continue", type="primary")
@@ -159,7 +149,6 @@ def _render_first_run_setup(existing: dict) -> None:
         {
             "setup_complete": True,
             "openai_api_key": api_key_in.strip(),
-            "openai_model": model_in.strip() or "gpt-6-luna",
             "tally_company": company_in.strip() or "Enterprise-Infotech",
             "tally_url": url_in.strip() or "http://localhost:9000",
             "my_gstin": re.sub(r"\s", "", gstin_in).upper(),
@@ -167,8 +156,6 @@ def _render_first_run_setup(existing: dict) -> None:
             "tally_fy_from": fy_from_in.strip(),
             "tally_fy_to": fy_to_in.strip(),
             "confidence_threshold": int(confidence_in),
-            "auto_push": bool(auto_push_in),
-            "push_warnings": bool(push_warnings_in),
         }
     )
     st.success("Settings saved. Loading the app...")
@@ -182,17 +169,6 @@ if force_setup or not user_cfg.get("setup_complete"):
 
 st.title("Purchase Bill AI Agent")
 
-PRODUCTION_MODEL = (
-    os.getenv("OPENAI_MODEL", "").strip()
-    or str(user_cfg.get("openai_model") or "").strip()
-    or "gpt-6-luna"
-)
-try:
-    if PRODUCTION_MODEL == "gpt-6-luna":
-        PRODUCTION_MODEL = st.secrets.get("OPENAI_MODEL", PRODUCTION_MODEL) or PRODUCTION_MODEL
-except Exception:
-    pass
-
 api_key = os.getenv("OPENAI_API_KEY", "") or str(user_cfg.get("openai_api_key") or "")
 if not api_key:
     try:
@@ -200,50 +176,27 @@ if not api_key:
     except Exception:
         pass
 
+tally_company = str(user_cfg.get("tally_company") or "Enterprise-Infotech")
+tally_url = str(user_cfg.get("tally_url") or "http://localhost:9000")
+confidence_threshold = int(user_cfg.get("confidence_threshold") or 70)
+
 with st.sidebar:
-    st.header("Configuration")
-    if not api_key:
-        api_key = st.text_input(
-            "OpenAI API Key",
-            type="password",
-            help="Enter your API key if not configured in first-time setup.",
-        )
+    st.header("Settings")
+    if api_key:
+        st.success("API key loaded")
     else:
-        st.success("API Key loaded")
+        st.error("API key missing — open Setup to add it.")
+    st.caption(f"Model: `{PRODUCTION_MODEL}` (fixed)")
+    st.caption(f"Tally company: {tally_company}")
+    st.caption(f"Tally URL: {tally_url}")
+    st.caption(f"Confidence flag ≤ {confidence_threshold}%")
+    st.info("Every invoice must be marked Reviewed before Push to Tally.")
 
-    confidence_threshold = st.slider(
-        "Low confidence threshold",
-        min_value=0,
-        max_value=100,
-        value=int(user_cfg.get("confidence_threshold") or 70),
-        help="Invoices at or below this score must be reviewed before Excel download / auto-push.",
-    )
-
-    tally_company = st.text_input(
-        "Tally Company Name",
-        value=str(user_cfg.get("tally_company") or "Enterprise-Infotech"),
-    )
-    tally_url = st.text_input(
-        "Tally Server URL",
-        value=str(user_cfg.get("tally_url") or "http://localhost:9000"),
-    )
-
-    auto_push = st.checkbox(
-        "Auto-push to Tally after extraction",
-        value=bool(user_cfg.get("auto_push", True)),
-        help="Upload is all you do. Rows that pass every check are pushed automatically.",
-    )
-    push_warnings = st.checkbox(
-        "Also auto-push rows with warnings",
-        value=bool(user_cfg.get("push_warnings", False)),
-        help="Off = rows where the voucher type was guessed wait for your confirmation.",
-    )
-
-    if st.button("Edit first-time setup"):
+    if st.button("Edit setup"):
         st.session_state["force_setup"] = True
         st.rerun()
 
-    if st.button("Clear Cache & Reset"):
+    if st.button("Clear cache & reset"):
         st.cache_data.clear()
         st.session_state.pop("push_log", None)
         st.session_state.pop("reviewed_map", None)
@@ -898,7 +851,7 @@ def _build_openai_user_content(file_bytes: bytes, filename: str, suffix: str):
 
 
 @st.cache_data(show_spinner=False)
-def _call_openai_api(file_bytes: bytes, filename: str, suffix: str, key: str):
+def _call_openai_api(file_bytes: bytes, filename: str, suffix: str, key: str, model: str):
     """Returns a list of raw invoice dicts extracted by OpenAI."""
     client = OpenAI(api_key=key, timeout=90.0)
     user_content = _build_openai_user_content(file_bytes, filename, suffix)
@@ -911,25 +864,25 @@ def _call_openai_api(file_bytes: bytes, filename: str, suffix: str, key: str):
     for attempt in range(3):
         try:
             response = client.chat.completions.create(
-                model=PRODUCTION_MODEL,
+                model=model,
                 messages=[{"role": "user", "content": user_content}],
                 response_format={"type": "json_object"},
                 temperature=0,
             )
             text = (response.choices[0].message.content or "").strip()
             if not text:
-                errors.append(f"{PRODUCTION_MODEL}: empty response")
+                errors.append(f"{model}: empty response")
                 continue
             invoices = _parse_model_json_text(text)
             if invoices:
                 return invoices
-            errors.append(f"{PRODUCTION_MODEL}: no invoices found in response")
+            errors.append(f"{model}: no invoices found in response")
         except json.JSONDecodeError as e:
-            errors.append(f"{PRODUCTION_MODEL}: invalid JSON ({e})")
+            errors.append(f"{model}: invalid JSON ({e})")
             continue
         except Exception as e:
             msg = str(e)
-            errors.append(f"{PRODUCTION_MODEL}: {msg[:250]}")
+            errors.append(f"{model}: {msg[:250]}")
             if _is_retryable(msg):
                 time.sleep(2 ** attempt)
                 continue
@@ -951,7 +904,7 @@ def extract_file(file_bytes: bytes, filename: str, key: str):
         elif suffix == ".csv":
             raws = parse_csv_tables(file_bytes)
         else:
-            raws = _call_openai_api(file_bytes, filename, suffix, key)
+            raws = _call_openai_api(file_bytes, filename, suffix, key, PRODUCTION_MODEL)
     except Exception as e:
         st.error(f"Error processing {filename}: {e}")
         return [], []
@@ -1049,7 +1002,8 @@ def validate_row(row: dict, items: list):
     gstin = s(row.get("Party GSTIN")).upper()
     if gstin and not GSTIN_RE.match(gstin):
         warnings.append("Party GSTIN format looks wrong")
-    if "⚠" in s(row.get("Detection Note")):
+    note = s(row.get("Detection Note")).lower()
+    if "please verify" in note or "could not match" in note:
         warnings.append("Voucher type was guessed - please verify")
     return errors, warnings
 
@@ -1368,7 +1322,7 @@ def test_tally_connection(cfg: dict):
         if cfg["company"].lower() in r.text.lower():
             return True, f"Connected. Company '{cfg['company']}' is open in Tally."
         return False, ("Connected to Tally, but the company name was not found. "
-                       "Open that company in TallyPrime or fix the name in the sidebar.")
+                       "Open that company in TallyPrime or fix the name in Setup.")
     except Exception as e:
         return False, f"Cannot reach Tally at {cfg['url']}: {e}"
 
@@ -1404,9 +1358,9 @@ ITEM_COLUMNS = [
 ]
 
 st.caption(
-    "Upload your invoices (PDF, image, JSON, Excel, or CSV). The app extracts data with OpenAI, "
-    "decides Purchase / Sales / Credit Note / Debit Note, checks confidence, validates amounts, "
-    "and can post them to TallyPrime."
+    "Upload invoices (PDF, image, JSON, Excel, or CSV). The app extracts data, "
+    "suggests Purchase / Sales / Credit Note / Debit Note, then waits for human review. "
+    "Nothing is sent to TallyPrime until you tick Reviewed and click Push to Tally."
 )
 
 uploaded_files = st.file_uploader(
@@ -1416,24 +1370,30 @@ uploaded_files = st.file_uploader(
 )
 
 
-def _status_of(errors, warnings, key, push_log):
+def _status_of(errors, warnings, key, push_log, reviewed: bool):
     entry = push_log.get(key)
     if errors:
-        return " Fix required"
+        return "Fix required"
     if entry and entry["ok"]:
-        return " Pushed to Tally"
+        return "Pushed to Tally"
     if entry and not entry["ok"]:
         return "Push failed"
+    if not reviewed:
+        return "Awaiting review"
     if warnings:
-        return " Check"
-    return "Ready"
+        return "Reviewed — check warnings"
+    return "Ready to push"
+
+
+def _row_review_key(row: dict) -> str:
+    return f"{s(row.get('Source File'))}|{s(row.get('Invoice Number'))}"
 
 
 if uploaded_files:
     needs_api_key = any(not is_structured_file(f.name) for f in uploaded_files)
     if needs_api_key and not api_key:
         st.error(
-            "Please enter your OpenAI API Key in the sidebar or secrets "
+            "OpenAI API Key is missing. Open Setup from the sidebar "
             "(required for PDF/image files). JSON, Excel, and CSV can be parsed without it."
         )
         st.stop()
@@ -1443,7 +1403,7 @@ if uploaded_files:
     for idx, uploaded in enumerate(uploaded_files):
         progress.progress(
             idx / len(uploaded_files),
-            text=f"Step 1/3 - Extracting ({idx + 1}/{len(uploaded_files)}): {uploaded.name}...",
+            text=f"Extracting ({idx + 1}/{len(uploaded_files)}): {uploaded.name}...",
         )
         sums, itms = extract_file(uploaded.getvalue(), uploaded.name, api_key)
         parsed_summaries.extend(sums)
@@ -1453,78 +1413,50 @@ if uploaded_files:
     if not parsed_summaries:
         st.stop()
 
-    st.success(f"Extracted {len(parsed_summaries)} document(s)")
+    st.success(f"Extracted {len(parsed_summaries)} document(s). Review each one before pushing to Tally.")
 
     push_log = st.session_state.setdefault("push_log", {})
     base_items_df = pd.DataFrame(parsed_items) if parsed_items else pd.DataFrame(columns=ITEM_COLUMNS)
     base_counts = pd.Series([r["Source File"] for r in parsed_summaries]).value_counts().to_dict()
 
-    needs_attention = False
-    pending = []
-    for srow in parsed_summaries:
-        items = match_items(base_items_df, srow, base_counts.get(srow["Source File"], 1))
-        errors, warnings = validate_row(srow, items)
-        key = voucher_key(srow)
-        conf = normalize_confidence(srow.get("Confidence (%)", 50))
-        low_conf = conf <= confidence_threshold
-        reviewed_key = f"{s(srow.get('Source File'))}|{s(srow.get('Invoice Number'))}"
-        reviewed = bool(st.session_state.get("reviewed_map", {}).get(reviewed_key, False))
-        if errors or (warnings and not push_warnings) or (low_conf and not reviewed):
-            needs_attention = True
-        if (
-            auto_push
-            and not errors
-            and key not in push_log
-            and (push_warnings or not warnings)
-            and (not low_conf or reviewed)
-        ):
-            pending.append((srow, items, key))
-
-    if pending:
-        with st.spinner("Step 2/3 - Checking TallyPrime connection..."):
-            tally_ok, tally_msg = test_tally_connection(CFG)
-        if not tally_ok:
-            st.error(f"Auto-push skipped. {tally_msg}")
-        else:
-            with st.spinner(f"Step 3/3 - Pushing {len(pending)} voucher(s) to TallyPrime..."):
-                for srow, items, key in pending:
-                    ok, message = push_to_tally(srow, items, CFG)
-                    push_log[key] = {"ok": ok, "message": message}
-
-    
     summary_df = pd.DataFrame(parsed_summaries)
     if "Confidence (%)" not in summary_df.columns:
         summary_df["Confidence (%)"] = 50
     if "Confidence Reason" not in summary_df.columns:
         summary_df["Confidence Reason"] = ""
-    summary_df["Needs Review"] = (
-        summary_df["Confidence (%)"].fillna(0).astype(float) <= confidence_threshold
-    )
+
     if "reviewed_map" not in st.session_state:
         st.session_state.reviewed_map = {}
-    current_keys = {
-        f"{s(r.get('Source File'))}|{s(r.get('Invoice Number'))}"
-        for r in parsed_summaries
-    }
+    current_keys = {_row_review_key(r) for r in parsed_summaries}
     st.session_state.reviewed_map = {
         k: v for k, v in st.session_state.reviewed_map.items() if k in current_keys
     }
+
+    flagged_rows = []
+    for srow in parsed_summaries:
+        items = match_items(base_items_df, srow, base_counts.get(srow["Source File"], 1))
+        errors, warnings = validate_row(srow, items)
+        conf = normalize_confidence(srow.get("Confidence (%)", 50))
+        flagged_rows.append(bool(errors or warnings or conf <= confidence_threshold))
+
+    summary_df["Needs Review"] = flagged_rows
     summary_df["Reviewed"] = [
-        bool(
-            st.session_state.reviewed_map.get(
-                f"{s(r.get('Source File'))}|{s(r.get('Invoice Number'))}", False
-            )
-        )
+        bool(st.session_state.reviewed_map.get(_row_review_key(r), False))
         for r in parsed_summaries
     ]
 
-    low_count = int(summary_df["Needs Review"].sum())
-    if low_count:
-        needs_attention = True
+    low_count = int(
+        (summary_df["Confidence (%)"].fillna(0).astype(float) <= confidence_threshold).sum()
+    )
+    flag_count = int(summary_df["Needs Review"].sum())
+    st.info(
+        "Human review is required for every invoice before Excel download or Push to Tally. "
+        "Open the panel below, correct anything that looks wrong, then tick Reviewed on each row."
+    )
+    if flag_count:
         st.warning(
-            f"{low_count} invoice(s) have confidence ≤ {confidence_threshold}%. "
-            "Review/edit them and tick Reviewed before downloading Excel "
-            "(and before they can auto-push)."
+            f"{flag_count} invoice(s) have validation warnings, errors, or confidence "
+            f"≤ {confidence_threshold}%. Check those first."
         )
 
     preferred_order = [
@@ -1537,7 +1469,7 @@ if uploaded_files:
     ordered_cols += [c for c in summary_df.columns if c not in ordered_cols]
     summary_df = summary_df[ordered_cols]
 
-    with st.expander("Review and edit extracted data", expanded=needs_attention or low_count > 0):
+    with st.expander("Review and edit extracted data", expanded=True):
         st.subheader("Extracted Invoices")
         edited_summary = show_editor(
             summary_df,
@@ -1550,21 +1482,25 @@ if uploaded_files:
                 "Confidence (%)": st.column_config.NumberColumn(
                     "Confidence (%)", min_value=0, max_value=100, format="%d"
                 ),
-                "Needs Review": st.column_config.CheckboxColumn("Needs Review", disabled=True),
+                "Needs Review": st.column_config.CheckboxColumn(
+                    "Needs Review",
+                    disabled=True,
+                    help="Auto-flagged when confidence is low or validation found issues.",
+                ),
                 "Reviewed": st.column_config.CheckboxColumn(
                     "Reviewed",
-                    help="Mark after you have checked and corrected this invoice",
+                    help="Required on every invoice before Excel download or Push to Tally.",
                 ),
                 "Confidence Reason": st.column_config.TextColumn("Confidence Reason", width="medium"),
             },
         )
         for _, row in edited_summary.iterrows():
-            rk = f"{s(row.get('Source File'))}|{s(row.get('Invoice Number'))}"
-            st.session_state.reviewed_map[rk] = bool(row.get("Reviewed", False))
+            st.session_state.reviewed_map[_row_review_key(row.to_dict())] = bool(
+                row.get("Reviewed", False)
+            )
         st.subheader("Extracted Line Items")
         edited_items = show_editor(base_items_df, num_rows="dynamic", key="items_editor")
 
-    
     file_counts = edited_summary["Source File"].astype(str).value_counts().to_dict()
     ready_rows, check_rows = [], []
     for _, srow in edited_summary.iterrows():
@@ -1572,18 +1508,19 @@ if uploaded_files:
         items = match_items(edited_items, rd, file_counts.get(s(rd.get("Source File")), 1))
         errors, warnings = validate_row(rd, items)
         key = voucher_key(rd)
-        status = _status_of(errors, warnings, key, push_log)
+        reviewed = bool(rd.get("Reviewed", False))
+        status = _status_of(errors, warnings, key, push_log, reviewed)
         entry = push_log.get(key)
         issues = errors + warnings
         if entry:
             issues = [entry["message"]] + issues
-        if not errors:
-            ready_rows.append((rd, items, key))
         conf = normalize_confidence(rd.get("Confidence (%)", 50))
-        if conf <= confidence_threshold and not bool(rd.get("Reviewed", False)):
-            issues = ["Low confidence - human review required"] + issues
-            if status == "Ready":
-                status = " Check"
+        if not reviewed:
+            issues = ["Human review required — tick Reviewed after checking"] + issues
+        elif conf <= confidence_threshold:
+            issues = [f"Low confidence (≤ {confidence_threshold}%) — confirm carefully"] + issues
+        if not errors and reviewed:
+            ready_rows.append((rd, items, key))
         check_rows.append(
             {
                 "Source File": s(rd.get("Source File")),
@@ -1592,6 +1529,7 @@ if uploaded_files:
                 "Voucher Type": s(rd.get("Voucher Type")),
                 "Confidence (%)": conf,
                 "Total (₹)": money(rd.get("Invoice Total (₹)")),
+                "Reviewed": reviewed,
                 "Status": status,
                 "Details": " | ".join(issues),
             }
@@ -1600,20 +1538,10 @@ if uploaded_files:
     st.subheader("Result")
     st.dataframe(pd.DataFrame(check_rows), hide_index=True)
 
-    if needs_attention and auto_push:
-        st.info(
-            "Some rows were not auto-pushed because of errors or a guessed voucher type. "
-            "Open 'Review and edit', correct them, then click 'Push to Tally' below."
-        )
-
-    
-    needs_review_mask = (
-        edited_summary["Confidence (%)"].fillna(0).astype(float) <= confidence_threshold
-    )
     reviewed_mask = edited_summary.get(
         "Reviewed", pd.Series([False] * len(edited_summary))
     ).fillna(False).astype(bool)
-    pending_review = needs_review_mask & ~reviewed_mask
+    pending_review = ~reviewed_mask
     pending_review_count = int(pending_review.sum())
     export_summary = edited_summary.drop(
         columns=["Needs Review", "Reviewed"], errors="ignore"
@@ -1624,8 +1552,8 @@ if uploaded_files:
         if pending_review_count:
             pending_files = edited_summary.loc[pending_review, "Source File"].astype(str).tolist()
             st.error(
-                "Human review required before Excel download. Still pending "
-                f"({pending_review_count}): " + ", ".join(pending_files)
+                "Human review required before Excel download or Push to Tally. "
+                f"Still pending ({pending_review_count}): " + ", ".join(pending_files)
             )
             st.download_button(
                 label="Download Excel Report",
@@ -1636,7 +1564,9 @@ if uploaded_files:
             )
         else:
             if low_count:
-                st.info("All low-confidence invoices have been reviewed.")
+                st.info("All invoices reviewed, including low-confidence ones.")
+            else:
+                st.info("All invoices reviewed.")
             excel_data = create_excel_workbook(export_summary, edited_items)
             st.download_button(
                 label="Download Excel Report",
@@ -1647,19 +1577,33 @@ if uploaded_files:
     with col2:
         allow_repush = st.checkbox("Allow re-pushing vouchers already pushed", value=False)
     with col3:
-        push_clicked = st.button("Push to Tally", type="primary")
+        push_clicked = st.button(
+            "Push to Tally",
+            type="primary",
+            disabled=pending_review_count > 0,
+            help="Disabled until every invoice is marked Reviewed.",
+        )
 
     if push_clicked:
-        todo = [(rd, it, k) for rd, it, k in ready_rows if allow_repush or not (push_log.get(k) or {}).get("ok")]
-        if not todo:
-            st.warning("Nothing to push: every valid row is already pushed, or has errors.")
+        if pending_review_count:
+            st.error("Tick Reviewed on every invoice before pushing to Tally.")
         else:
-            tally_ok, tally_msg = test_tally_connection(CFG)
-            if not tally_ok:
-                st.error(tally_msg)
+            todo = [
+                (rd, it, k)
+                for rd, it, k in ready_rows
+                if allow_repush or not (push_log.get(k) or {}).get("ok")
+            ]
+            if not todo:
+                st.warning(
+                    "Nothing to push: every reviewed row is already pushed, or still has errors."
+                )
             else:
-                with st.spinner("Pushing vouchers to TallyPrime..."):
-                    for rd, items, key in todo:
-                        ok, message = push_to_tally(rd, items, CFG)
-                        push_log[key] = {"ok": ok, "message": message}
-                        (st.success if ok else st.error)(message)
+                tally_ok, tally_msg = test_tally_connection(CFG)
+                if not tally_ok:
+                    st.error(tally_msg)
+                else:
+                    with st.spinner("Pushing vouchers to TallyPrime..."):
+                        for rd, items, key in todo:
+                            ok, message = push_to_tally(rd, items, CFG)
+                            push_log[key] = {"ok": ok, "message": message}
+                    st.rerun()

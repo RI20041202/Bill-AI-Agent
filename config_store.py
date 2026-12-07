@@ -11,10 +11,12 @@ from typing import Any
 
 CONFIG_FILENAME = "user_config.json"
 
+# Fixed extraction model — not user-configurable.
+PRODUCTION_MODEL = "gpt-6-luna"
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "setup_complete": False,
     "openai_api_key": "",
-    "openai_model": "gpt-6-luna",
     "tally_company": "Enterprise-Infotech",
     "tally_url": "http://localhost:9000",
     "my_gstin": "",
@@ -22,8 +24,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tally_fy_from": "",
     "tally_fy_to": "",
     "confidence_threshold": 70,
-    "auto_push": True,
-    "push_warnings": False,
 }
 
 
@@ -59,6 +59,10 @@ def load_user_config() -> dict[str, Any]:
             data.update(loaded)
     except (OSError, json.JSONDecodeError):
         pass
+    # Drop legacy keys that are no longer used.
+    data.pop("openai_model", None)
+    data.pop("auto_push", None)
+    data.pop("push_warnings", None)
     return data
 
 
@@ -66,6 +70,9 @@ def save_user_config(updates: dict[str, Any]) -> Path:
     path = config_path()
     data = load_user_config()
     data.update(updates)
+    data.pop("openai_model", None)
+    data.pop("auto_push", None)
+    data.pop("push_warnings", None)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return path
