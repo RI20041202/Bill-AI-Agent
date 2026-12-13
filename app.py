@@ -867,7 +867,6 @@ def _call_openai_api(file_bytes: bytes, filename: str, suffix: str, key: str, mo
                 model=model,
                 messages=[{"role": "user", "content": user_content}],
                 response_format={"type": "json_object"},
-                temperature=0,
             )
             text = (response.choices[0].message.content or "").strip()
             if not text:
