@@ -15,7 +15,7 @@ from openai import OpenAI
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from config_store import PRODUCTION_MODEL, config_path, load_user_config, save_user_config
+from config_store import PRODUCTION_MODEL, app_home, config_path, load_user_config, save_user_config
 
 
 st.set_page_config(page_title="Purchase Bill Agent", layout="wide")
@@ -623,6 +623,65 @@ def _collapse_spaces(text: str) -> str:
     return " ".join(text.split())
 
 
+HEADER_CACHE_PATH = app_home() / "header_map_cache.json"
+
+
+def _load_header_cache() -> dict:
+    try:
+        return json.loads(HEADER_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_header_cache(cache: dict) -> None:
+    try:
+        HEADER_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _map_headers_with_ai(columns, key: str) -> dict:
+    """Ask OpenAI to map column headers to known fields. Sends header names only, never data rows."""
+    if not key:
+        return {}
+    originals = {str(c): c for c in columns}
+    names = sorted(originals.keys())
+    cache_key = "|".join(names)
+    cache = _load_header_cache()
+    if cache_key not in cache:
+        fields = list(HEADER_ALIASES.keys())
+        prompt = (
+            "You map spreadsheet column headers to invoice fields. "
+            f"Allowed fields: {', '.join(fields)}. "
+            'Return JSON: {"mapping": {"<header>": "<field>"}}. '
+            "Use only headers from the list and fields from the allowed list. "
+            "Leave out any tax RATE column such as 'CGST %' or 'GST %'. "
+            "Leave out anything you are not sure about.\n"
+            f"Headers: {json.dumps(names)}"
+        )
+        try:
+            client = OpenAI(api_key=key, timeout=30.0)
+            resp = client.chat.completions.create(
+                model=PRODUCTION_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+            )
+            data = json.loads(resp.choices[0].message.content or "{}")
+            raw = data.get("mapping", {}) if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+        valid = {}
+        for header, field in raw.items():
+            if header not in originals or field not in fields:
+                continue
+            if "%" in header or "rate" in header.lower():
+                continue  # safety net: rate columns are never amounts
+            valid.setdefault(field, header)
+        cache[cache_key] = valid
+        _save_header_cache(cache)
+    return {field: originals[h] for field, h in cache[cache_key].items() if h in originals}
+
+
 def _map_columns(columns) -> dict:
     normalized = {_collapse_spaces(_norm_col(c)): c for c in columns}
     mapping = {}
@@ -632,6 +691,9 @@ def _map_columns(columns) -> dict:
             if key in normalized:
                 mapping[field] = normalized[key]
                 break
+    if len(mapping) < len(HEADER_ALIASES):
+        for field, col in _map_headers_with_ai(columns, api_key).items():
+            mapping.setdefault(field, col)
     return mapping
 
 
