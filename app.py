@@ -168,7 +168,6 @@ if force_setup or not user_cfg.get("setup_complete"):
     _render_first_run_setup(user_cfg)
 
 st.title("Purchase Bill AI Agent")
-st.caption("Build: task-7-header-ai v3")
 
 api_key = os.getenv("OPENAI_API_KEY", "") or str(user_cfg.get("openai_api_key") or "")
 if not api_key:
