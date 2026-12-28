@@ -1,5 +1,6 @@
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -15,7 +16,7 @@ from openai import OpenAI
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
-from config_store import PRODUCTION_MODEL, config_path, load_user_config, save_user_config
+from config_store import PRODUCTION_MODEL, app_home, config_path, load_user_config, save_user_config
 
 
 st.set_page_config(page_title="Purchase Bill Agent", layout="wide")
@@ -201,6 +202,13 @@ with st.sidebar:
         st.session_state.pop("push_log", None)
         st.session_state.pop("reviewed_map", None)
         st.rerun()
+
+    if st.button("Forget previously read invoices"):
+        try:
+            (app_home() / "seen_invoices.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        st.success("Record cleared. Previously read invoices can be uploaded again.")
 
 
 _extra_names = [n.strip() for n in _get_setting("MY_BUSINESS_NAMES").split(",") if n.strip()]
@@ -1013,6 +1021,28 @@ def voucher_key(row: dict) -> str:
     )
 
 
+SEEN_PATH = app_home() / "seen_invoices.json"
+
+
+def _load_seen() -> dict:
+    try:
+        data = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
+        return {"files": data.get("files", {}), "invoices": data.get("invoices", {})}
+    except (OSError, json.JSONDecodeError, AttributeError):
+        return {"files": {}, "invoices": {}}
+
+
+def _save_seen(seen: dict) -> None:
+    try:
+        SEEN_PATH.write_text(json.dumps(seen, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _file_fingerprint(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 # ----------------------------------------------------------------------------
 # Tally XML
 # ----------------------------------------------------------------------------
@@ -1398,16 +1428,43 @@ if uploaded_files:
         st.stop()
 
     parsed_summaries, parsed_items = [], []
+    blocked = []
+    seen = _load_seen()
+    batch_keys = set()
     progress = st.progress(0, text="Reading invoices...")
     for idx, uploaded in enumerate(uploaded_files):
         progress.progress(
             idx / len(uploaded_files),
             text=f"Extracting ({idx + 1}/{len(uploaded_files)}): {uploaded.name}...",
         )
-        sums, itms = extract_file(uploaded.getvalue(), uploaded.name, api_key)
-        parsed_summaries.extend(sums)
-        parsed_items.extend(itms)
+        data = uploaded.getvalue()
+        file_fp = _file_fingerprint(data)
+        if file_fp in seen["files"]:
+            blocked.append(f"{uploaded.name}: this exact file was already read")
+            continue
+        sums, itms = extract_file(data, uploaded.name, api_key)
+        kept = []
+        for srow in sums:
+            ik = voucher_key(srow)
+            if ik in seen["invoices"] or ik in batch_keys:
+                blocked.append(
+                    f"{uploaded.name}: invoice {s(srow.get('Invoice Number'))} "
+                    f"({s(srow.get('Party Name'))}) was already read"
+                )
+                continue
+            batch_keys.add(ik)
+            kept.append(srow)
+        if kept:
+            parsed_summaries.extend(kept)
+            parsed_items.extend(itms)
+            seen["files"][file_fp] = {"name": uploaded.name}
+            for srow in kept:
+                seen["invoices"][voucher_key(srow)] = {"file": uploaded.name}
     progress.empty()
+    _save_seen(seen)
+
+    if blocked:
+        st.error("Blocked as duplicates, not added:\n\n" + "\n".join(f"- {b}" for b in blocked))
 
     if not parsed_summaries:
         st.stop()
