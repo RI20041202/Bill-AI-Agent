@@ -5,6 +5,7 @@ venv/
 .venv-build/
 .env
 user_config.json
+seen_invoices.json
 build/
 dist/
 *.spec.bak
