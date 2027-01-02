@@ -17,6 +17,16 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from config_store import PRODUCTION_MODEL, app_home, config_path, load_user_config, save_user_config
+from tally_party import (
+    PARTY_MAP_FILENAME,
+    classify_party,
+    fetch_party_index,
+    find_ledger,
+    load_party_map,
+    party_match_key,
+    remember_party_mapping,
+    xml_escape,
+)
 
 
 st.set_page_config(page_title="Purchase Bill Agent", layout="wide")
@@ -272,18 +282,6 @@ STRUCTURED_SUFFIXES = {".json", ".xlsx", ".xls", ".csv"}
 
 def is_structured_file(filename: str) -> bool:
     return Path(filename).suffix.lower() in STRUCTURED_SUFFIXES
-
-
-def xml_escape(text) -> str:
-    return (
-        str(text or "")
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-        .replace("'", "&apos;")
-        .strip()
-    )
 
 
 def fmt_qty(qty: float) -> str:
@@ -1130,6 +1128,7 @@ def voucher_key(row: dict) -> str:
 
 
 SEEN_PATH = app_home() / "seen_invoices.json"
+PARTY_MAP_PATH = app_home() / PARTY_MAP_FILENAME
 
 
 def _load_seen() -> dict:
@@ -1470,6 +1469,188 @@ def test_tally_connection(cfg: dict):
         return False, f"Cannot reach Tally at {cfg['url']}: {e}"
 
 
+def _party_group(voucher_type: str) -> str:
+    rule = VOUCHER_RULES.get(s(voucher_type) or "Purchase") or VOUCHER_RULES["Purchase"]
+    return rule["group"]
+
+
+def _cancel_party_push() -> None:
+    st.session_state.pop("party_push", None)
+    st.session_state["party_push_cancelled"] = True
+
+
+def begin_party_matching(todo: list) -> str:
+    """Fetch Tally party ledgers once and decide which names still need confirmation."""
+    tally_ok, tally_msg = test_tally_connection(CFG)
+    if not tally_ok:
+        return tally_msg
+    try:
+        index = fetch_party_index(CFG, _post)
+    except Exception as exc:
+        return f"Could not read party ledgers from Tally: {exc}"
+
+    party_map = load_party_map(PARTY_MAP_PATH)
+    grouped: dict[str, dict] = {}
+    for rd, _items, _key in todo:
+        extracted = s(rd.get("Party Name"))
+        group = _party_group(rd.get("Voucher Type"))
+        match_key = party_match_key(group, extracted)
+        bucket = grouped.setdefault(
+            match_key,
+            {
+                "extracted": extracted,
+                "group": group,
+                "gstin": "",
+                "invoices": [],
+            },
+        )
+        if not bucket["gstin"]:
+            bucket["gstin"] = s(rd.get("Party GSTIN")).upper()
+        invoice_label = s(rd.get("Invoice Number")) or s(rd.get("Source File"))
+        if invoice_label:
+            bucket["invoices"].append(invoice_label)
+
+    queue = {}
+    resolutions = {}
+    pending = []
+    for match_key, bucket in grouped.items():
+        extracted = bucket["extracted"]
+        if extracted.lower() == "cash":
+            resolutions[match_key] = extracted
+            continue
+        classified = classify_party(
+            extracted,
+            bucket["gstin"],
+            bucket["group"],
+            index,
+            party_map,
+            names_match,
+        )
+        classified["invoices"] = bucket["invoices"]
+        classified["gstin"] = bucket["gstin"]
+        queue[match_key] = classified
+        if classified["status"] == "exact":
+            resolutions[match_key] = classified["chosen"]
+        else:
+            pending.append(match_key)
+
+    st.session_state.party_push = {
+        "todo": todo,
+        "resolutions": resolutions,
+        "pending": pending,
+        "queue": queue,
+        "index": index,
+    }
+    return ""
+
+
+def _apply_party_choice(match_key: str, chosen_name: str) -> None:
+    state = st.session_state.get("party_push") or {}
+    item = (state.get("queue") or {}).get(match_key) or {}
+    chosen = s(chosen_name)
+    state.setdefault("resolutions", {})[match_key] = chosen
+    state["pending"] = [key for key in state.get("pending", []) if key != match_key]
+    remember_party_mapping(PARTY_MAP_PATH, item.get("group", ""), item.get("extracted", ""), chosen)
+    st.session_state.party_push = state
+
+
+@st.dialog("Match party ledger", width="large", on_dismiss=_cancel_party_push)
+def party_match_dialog() -> None:
+    state = st.session_state.get("party_push") or {}
+    pending = state.get("pending") or []
+    if not pending:
+        return
+
+    match_key = pending[0]
+    item = state["queue"][match_key]
+    remaining = len(pending)
+    st.write(
+        f"Invoice party **{item['extracted']}** was not found as an exact ledger name "
+        f"under **{item['group']}**."
+    )
+    if item.get("invoices"):
+        st.caption("Used on invoice(s): " + ", ".join(item["invoices"]))
+    if item.get("reason") == "gstin":
+        st.info(f"GSTIN matches existing ledger **{item['preselect']}**. Confirm or choose another ledger.")
+    elif item.get("reason") == "remembered":
+        st.info(f"Previously mapped to **{item['preselect']}**. Confirm or choose another ledger.")
+    st.caption(f"{remaining} unmatched part{'y' if remaining == 1 else 'ies'} left.")
+
+    search = st.text_input("Search existing ledgers", key=f"party_search_{match_key}")
+    options = item.get("options") or []
+    if search.strip():
+        needle = search.strip().lower()
+        options = [led for led in options if needle in led["name"].lower()]
+    option_names = [led["name"] for led in options]
+    default_name = item.get("preselect") if item.get("preselect") in option_names else (option_names[0] if option_names else "")
+    selected = ""
+    if option_names:
+        selected = st.selectbox(
+            "Existing ledgers from Tally",
+            option_names,
+            index=option_names.index(default_name) if default_name in option_names else 0,
+            key=f"party_select_{match_key}_{search.strip().lower()}",
+        )
+    else:
+        st.warning("No matching party ledger is available in this Tally group.")
+
+    new_name = st.text_input(
+        "Or create a new ledger",
+        value=item["extracted"],
+        key=f"party_create_{match_key}",
+        help="Edit this if the invoice used a short or handwritten name.",
+    )
+
+    use_col, create_col, cancel_col = st.columns(3)
+    with use_col:
+        if st.button("Use selected ledger", type="primary", disabled=not selected, key=f"party_use_{match_key}"):
+            _apply_party_choice(match_key, selected)
+            st.rerun()
+    with create_col:
+        if st.button("Create new ledger", key=f"party_new_{match_key}"):
+            chosen = s(new_name)
+            if not chosen:
+                st.error("Enter a ledger name to create.")
+            else:
+                existing = find_ledger(state["index"].get(item["group"], []), chosen)
+                _apply_party_choice(match_key, existing["name"] if existing else chosen)
+                st.rerun()
+    with cancel_col:
+        if st.button("Cancel push", key=f"party_cancel_{match_key}"):
+            _cancel_party_push()
+            st.rerun()
+
+
+def execute_resolved_push(state: dict) -> None:
+    push_log = st.session_state.setdefault("push_log", {})
+    with st.spinner("Pushing vouchers to TallyPrime..."):
+        for rd, items, key in state["todo"]:
+            row = dict(rd)
+            match_key = party_match_key(_party_group(row.get("Voucher Type")), s(row.get("Party Name")))
+            chosen = state.get("resolutions", {}).get(match_key)
+            if chosen:
+                row["Party Name"] = chosen
+            ok, message = push_to_tally(row, items, CFG)
+            push_log[key] = {"ok": ok, "message": message}
+
+
+def continue_party_matching() -> None:
+    if st.session_state.pop("party_push_cancelled", False):
+        st.info("Push cancelled. No vouchers were sent to Tally.")
+    error = st.session_state.pop("party_push_error", "")
+    if error:
+        st.error(error)
+    state = st.session_state.get("party_push")
+    if not state:
+        return
+    if state.get("pending"):
+        st.info("Match each unmatched party to an existing Tally ledger, or create a new ledger.")
+        party_match_dialog()
+        return
+    execute_resolved_push(state)
+    st.session_state.pop("party_push", None)
+    st.rerun()
+
 
 def create_excel_workbook(summary_df: pd.DataFrame, items_df: pd.DataFrame):
     output = BytesIO()
@@ -1511,6 +1692,9 @@ uploaded_files = st.file_uploader(
     type=["pdf", "png", "jpg", "jpeg", "webp", "tif", "tiff", "json", "xlsx", "xls", "csv"],
     accept_multiple_files=True,
 )
+
+if not uploaded_files:
+    st.session_state.pop("party_push", None)
 
 
 def _status_of(errors, warnings, key, push_log, reviewed: bool):
@@ -1780,12 +1964,9 @@ if uploaded_files:
                     "Nothing to push: every reviewed row is already pushed, or still has errors."
                 )
             else:
-                tally_ok, tally_msg = test_tally_connection(CFG)
-                if not tally_ok:
-                    st.error(tally_msg)
-                else:
-                    with st.spinner("Pushing vouchers to TallyPrime..."):
-                        for rd, items, key in todo:
-                            ok, message = push_to_tally(rd, items, CFG)
-                            push_log[key] = {"ok": ok, "message": message}
-                    st.rerun()
+                match_error = begin_party_matching(todo)
+                if match_error:
+                    st.session_state.pop("party_push", None)
+                    st.session_state["party_push_error"] = match_error
+
+    continue_party_matching()

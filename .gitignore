@@ -7,6 +7,7 @@ venv/
 user_config.json
 seen_invoices.json
 header_map_cache.json
+party_ledger_map.json
 build/
 dist/
 *.spec.bak
