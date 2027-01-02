@@ -930,7 +930,7 @@ def prepare_items(records):
         rate = money(it.get("Unit Price (₹)"))
         if rate <= 0 or abs(rate * qty - amount) > 0.5:
             rate = round(amount / qty, 2)
-        out.append({"desc": desc[:100], "qty": qty, "unit": unit, "rate": rate, "amount": amount})
+        out.append({"desc": desc[:100], "qty": qty, "unit": unit, "rate": rate, "amount": amount, "hsn_sac": s(it.get("HSN/SAC") or it.get("hsn_sac"))})
     return out
 
 
@@ -1067,6 +1067,10 @@ def _standard_envelope(report_id: str, company_xml: str, messages_xml: str, fy_f
     </BODY>
 </ENVELOPE>"""
 
+def is_service_item(item: dict) -> bool:
+    """True when the HSN/SAC code starts with 9 (a service, e.g. rent)."""
+    code = s(item.get("hsn_sac")).strip()
+    return code.startswith("9")
 
 def generate_tally_xml(row: dict, items: list, cfg: dict, variant: int = 1):
     vt = s(row.get("Voucher Type")) or "Purchase"
@@ -1135,6 +1139,8 @@ def generate_tally_xml(row: dict, items: list, cfg: dict, variant: int = 1):
 
     inventory_xml = ""
     for it in items:
+        if is_service_item(it):  # NEW
+            continue             # NEW: no stock item, no inventory line
         desc = xml_escape(it["desc"])
         unit = xml_escape(it["unit"])
         masters += msg.format(
