@@ -503,6 +503,8 @@ def normalize_invoice(raw: dict, filename: str):
         "Confidence (%)": confidence,
         "Confidence Reason": confidence_reason,
         "Detection Note": note,
+        "Detected Headers": " | ".join([s(v) for v in raw.get("_source_headers", []) if s(v)]),
+        "Detected Mapping": " ; ".join([s(v) for v in raw.get("_mapped_headers", []) if s(v)]),
     }
     return summary, items
 
@@ -595,17 +597,20 @@ HEADER_ALIASES = {
     "buyer_name": ["buyer name", "buyer", "customer", "bill to", "customer name"],
     "buyer_gstin": ["buyer gstin", "customer gstin", "bill to gstin"],
     "invoice_number": [
-        "invoice number", "invoice no", "invoice #", "inv no", "bill number", "bill no", "invoice",
+        "invoice number", "invoice no", "invoice #", "inv no", "inv no:", "bill number", "bill no", "invoice",
     ],
-    "invoice_date": ["invoice date", "bill date", "date", "inv date"],
+    "invoice_date": [
+        "invoice date", "bill date", "date", "dated", "inv date", "date of invoice",
+        "created at", "order date", "invoice created",
+    ],
     "taxable_value": [
-        "taxable value", "taxable amount", "taxable total", "taxable", "subtotal", "net amount",
+        "taxable value", "taxable amount", "taxable amt", "taxable total", "taxable", "subtotal", "sub total", "net amount",
     ],
-    "cgst": ["cgst", "cgst amount"],
-    "sgst": ["sgst", "sgst amount"],
-    "igst": ["igst", "igst amount"],
+    "cgst": ["cgst", "cgst amount", "cgst amt", "cgst value"],
+    "sgst": ["sgst", "sgst amount", "sgst amt", "sgst value"],
+    "igst": ["igst", "igst amount", "igst amt", "igst value"],
     "total_amount": [
-        "invoice total", "grand total", "total amount", "total", "amount", "net payable", "bill amount",
+        "invoice total", "grand total", "total amount", "total", "amount", "net payable", "bill amount", "invoice value",
     ],
     "item_description": [
         "item description", "description", "item", "product", "particulars", "item name",
@@ -631,6 +636,68 @@ def _collapse_spaces(text: str) -> str:
     return " ".join(text.split())
 
 
+HEADER_CACHE_PATH = app_home() / "header_map_cache.json"
+
+
+def _load_header_cache() -> dict:
+    try:
+        return json.loads(HEADER_CACHE_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _save_header_cache(cache: dict) -> None:
+    try:
+        HEADER_CACHE_PATH.write_text(json.dumps(cache, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _map_headers_with_ai(columns, key: str) -> dict:
+    """Ask OpenAI to map column headers to known fields. Sends header names only, never data rows."""
+    if not key:
+        return {}
+    originals = {str(c): c for c in columns}
+    names = sorted(originals.keys())
+    cache_key = "v2|" + "|".join(names)
+    cache = _load_header_cache()
+    if cache_key not in cache:
+        fields = list(HEADER_ALIASES.keys())
+        prompt = (
+            "You map spreadsheet column headers to invoice fields. "
+            f"Allowed fields: {', '.join(fields)}. "
+            'Return JSON: {"mapping": {"<header>": "<field>"}}. '
+            "Use only headers from the list and fields from the allowed list. "
+            "Leave out any tax RATE column such as 'CGST %' or 'GST %'. "
+            "Leave out anything you are not sure about.\n"
+            f"Headers: {json.dumps(names)}"
+        )
+        try:
+            client = OpenAI(api_key=key, timeout=30.0)
+            resp = client.chat.completions.create(
+                model=PRODUCTION_MODEL,
+                messages=[{"role": "user", "content": prompt}],
+                response_format={"type": "json_object"},
+            )
+            data = json.loads(resp.choices[0].message.content or "{}")
+            raw = data.get("mapping", {}) if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+        valid = {}
+        for header, field in raw.items():
+            if header not in originals or field not in fields:
+                continue
+            if "%" in header or "rate" in header.lower():
+                continue  # safety net: rate columns are never amounts
+            header_key = _collapse_spaces(_norm_col(header))
+            if header_key in {"tax", "taxes", "gst", "gst tax"} and field in {"cgst", "sgst", "igst"}:
+                continue
+            valid.setdefault(field, header)
+        cache[cache_key] = valid
+        _save_header_cache(cache)
+    return {field: originals[h] for field, h in cache[cache_key].items() if h in originals}
+
+
 def _map_columns(columns) -> dict:
     normalized = {_collapse_spaces(_norm_col(c)): c for c in columns}
     mapping = {}
@@ -640,6 +707,13 @@ def _map_columns(columns) -> dict:
             if key in normalized:
                 mapping[field] = normalized[key]
                 break
+    if len(mapping) < len(HEADER_ALIASES):
+        for field, col in _map_headers_with_ai(columns, api_key).items():
+            mapping.setdefault(field, col)
+
+    if "invoice_number" not in mapping and "name" in normalized:
+        mapping["invoice_number"] = normalized["name"]
+
     return mapping
 
 
@@ -697,6 +771,12 @@ def _raw_from_tabular_row(row, mapping, items, source_label: str):
                     "line_amount": money(_row_get(row, mapping, "line_amount", 0)),
                 }
             )
+    header_pairs = []
+    for field in sorted(mapping):
+        mapped_header = mapping.get(field)
+        if mapped_header is None:
+            continue
+        header_pairs.append(f"{field}<-{mapped_header}")
     return {
         "document_kind": _cell_str(_row_get(row, mapping, "voucher_type", "invoice")) or "invoice",
         "seller_name": seller_name,
@@ -712,6 +792,8 @@ def _raw_from_tabular_row(row, mapping, items, source_label: str):
         "total_amount": total,
         "confidence": 95,
         "confidence_reason": f"Parsed from {source_label}",
+        "_source_headers": [_cell_str(c) for c in row.index.tolist()],
+        "_mapped_headers": header_pairs,
         "items": raw_items,
     }
 
@@ -725,6 +807,30 @@ def _parse_tabular_sheets(sheets: dict, source_label: str = "tabular file"):
         if df.empty:
             continue
         mapping = _map_columns(df.columns)
+        if not mapping:
+            best_df = None
+            best_mapping = {}
+            max_header_scan = min(5, len(df))
+            for idx in range(max_header_scan):
+                candidate_headers = [_cell_str(v) for v in df.iloc[idx].tolist()]
+                if not any(candidate_headers):
+                    continue
+                if len({h for h in candidate_headers if h}) <= 1:
+                    continue
+                candidate_df = df.iloc[idx + 1 :].copy()
+                if candidate_df.empty:
+                    continue
+                candidate_df.columns = candidate_headers
+                candidate_df = candidate_df.dropna(how="all").dropna(axis=1, how="all")
+                if candidate_df.empty:
+                    continue
+                candidate_mapping = _map_columns(candidate_df.columns)
+                if len(candidate_mapping) > len(best_mapping):
+                    best_df = candidate_df
+                    best_mapping = candidate_mapping
+            if best_df is not None and best_mapping:
+                df = best_df
+                mapping = best_mapping
         if not mapping:
             continue
         tagged = (df, mapping, sheet_name)
@@ -1010,7 +1116,9 @@ def validate_row(row: dict, items: list):
     if gstin and not GSTIN_RE.match(gstin):
         warnings.append("Party GSTIN format looks wrong")
     note = s(row.get("Detection Note")).lower()
-    if "please verify" in note or "could not match" in note:
+    confidence_reason = s(row.get("Confidence Reason")).lower()
+    is_tabular_import = "parsed from excel spreadsheet" in confidence_reason or "parsed from csv file" in confidence_reason
+    if ("please verify" in note or "could not match" in note) and not is_tabular_import:
         warnings.append("Voucher type was guessed - please verify")
     return errors, warnings
 
@@ -1515,6 +1623,15 @@ if uploaded_files:
         "Human review is required for every invoice before Excel download or Push to Tally. "
         "Open the panel below, correct anything that looks wrong, then tick Reviewed on each row."
     )
+    header_debug_cols = ["Source File", "Detected Headers", "Detected Mapping"]
+    if all(col in summary_df.columns for col in header_debug_cols):
+        header_debug_df = summary_df[header_debug_cols].copy()
+        header_debug_df = header_debug_df[
+            header_debug_df["Detected Headers"].astype(str).str.strip() != ""
+        ].drop_duplicates(ignore_index=True)
+        if not header_debug_df.empty:
+            with st.expander("Detected source headers (debug)", expanded=False):
+                st.dataframe(header_debug_df, hide_index=True)
     if flag_count:
         st.warning(
             f"{flag_count} invoice(s) have validation warnings, errors, or confidence "
@@ -1612,7 +1729,10 @@ if uploaded_files:
     col1, col2, col3 = st.columns([1, 1, 1])
     with col1:
         if pending_review_count:
-            pending_files = edited_summary.loc[pending_review, "Source File"].astype(str).tolist()
+            pending_counts = (
+                edited_summary.loc[pending_review, "Source File"].astype(str).value_counts().to_dict()
+            )
+            pending_files = [f"{name} ({count})" for name, count in pending_counts.items()]
             st.error(
                 "Human review required before Excel download or Push to Tally. "
                 f"Still pending ({pending_review_count}): " + ", ".join(pending_files)
